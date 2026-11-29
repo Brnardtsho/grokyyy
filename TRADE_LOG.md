@@ -69,3 +69,6 @@ Rationale #2: 1H pullback short per strategy notes (px<EMA20<EMA50, RSI1H 51), s
 - Counting starts 2026-11-30 UTC. Results are appended by re-running the script (tools/paper_results/orb_fade.csv, unit R, no balances).
 - Pass rule fixed in advance: >= 60 pooled trades and >= 20 days, profit factor >= 1.3, max drawdown <= 10R -> candidate only (weak evidence). Otherwise drop.
 - Earlier tests that FAILED (3y crypto data / available metals+stock data): 4H breakout-retest, 4H EMA50 pullback, 1H Donchian+EMA, 1H RSI reversion, 15m EMA21 pullback, Bollinger reversion with ADX regime, 20-bar breakout with ADX, weekly and daily cross-sectional momentum, 1H pullback and Bollinger dip-buy on XAU/XAG, session-range breakout (long the breakout) on XAU/XAG/TSLA/NVDA/AAPL.
+
+## High-risk mode (user-approved 2026-11-29): dedicated cap 10 USDT, 5x isolated, SL+TP on OKX for every trade, daily loss cap 3 USDT
+- Trade H1: SOL-USDT-SWAP SHORT 0.71 contracts at 70.37, SL 71.57, TP 67.98 (OCO live on OKX). Result: pending.
