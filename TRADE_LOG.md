@@ -62,3 +62,10 @@ Rationale #2: 1H pullback short per strategy notes (px<EMA20<EMA50, RSI1H 51), s
 ## Later tasks (user asked 2026-11-22, NOT started)
 - Independent continuation when the agent stops: user-requested "AI model supervises with full freedom and continues after Claude stops". Needs (all provided by the USER, never pasted in chat): a Trade-only OKX API key (no withdraw), the Studio token for lfm25 (jonsnow-org/Ttbik, endpoint style /v1/chat/completions), a host (GitHub Actions or ModelScope Studio). Keep exchange-side stops and a total loss cap in code, outside the model's discretion (Ttbik docs: LFM2.5 invented a tool result once). Build in dry-run first.
 - Evaluate free open-source options (Freqtrade/FreqAI, Hummingbot, Kronos forecasting model, TradingAgents) with the same fixed backtest standard before delegating anything.
+
+## Forward paper test (no real money) - started 2026-11-29
+- User asked to stop active trading (2026-11-29). All real-money trading and the 4h supervisor are OFF.
+- Paper-only hypothesis: fade false session-range breakouts on XAU, XAG, TSLA, NVDA, AAPL perps (tools/paper_orb_fade.py, rules fixed in its docstring).
+- Counting starts 2026-11-30 UTC. Results are appended by re-running the script (tools/paper_results/orb_fade.csv, unit R, no balances).
+- Pass rule fixed in advance: >= 60 pooled trades and >= 20 days, profit factor >= 1.3, max drawdown <= 10R -> candidate only (weak evidence). Otherwise drop.
+- Earlier tests that FAILED (3y crypto data / available metals+stock data): 4H breakout-retest, 4H EMA50 pullback, 1H Donchian+EMA, 1H RSI reversion, 15m EMA21 pullback, Bollinger reversion with ADX regime, 20-bar breakout with ADX, weekly and daily cross-sectional momentum, 1H pullback and Bollinger dip-buy on XAU/XAG, session-range breakout (long the breakout) on XAU/XAG/TSLA/NVDA/AAPL.
