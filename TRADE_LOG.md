@@ -71,4 +71,4 @@ Rationale #2: 1H pullback short per strategy notes (px<EMA20<EMA50, RSI1H 51), s
 - Earlier tests that FAILED (3y crypto data / available metals+stock data): 4H breakout-retest, 4H EMA50 pullback, 1H Donchian+EMA, 1H RSI reversion, 15m EMA21 pullback, Bollinger reversion with ADX regime, 20-bar breakout with ADX, weekly and daily cross-sectional momentum, 1H pullback and Bollinger dip-buy on XAU/XAG, session-range breakout (long the breakout) on XAU/XAG/TSLA/NVDA/AAPL.
 
 ## High-risk mode (user-approved 2026-11-29): dedicated cap 10 USDT, 5x isolated, SL+TP on OKX for every trade, daily loss cap 3 USDT
-- Trade H1: SOL-USDT-SWAP SHORT 0.71 contracts at 70.37, SL 71.57, TP 67.98 (OCO live on OKX). Result: pending.
+- Trade H1: SOL-USDT-SWAP SHORT 0.71 contracts at 70.37, SL 71.57, TP 67.98 (OCO live on OKX). Result: closed at stop (SL 71.57 hit), loss about -0.90 USDT incl. fees.
