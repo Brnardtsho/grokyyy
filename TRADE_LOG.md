@@ -72,3 +72,4 @@ Rationale #2: 1H pullback short per strategy notes (px<EMA20<EMA50, RSI1H 51), s
 
 ## High-risk mode (user-approved 2026-11-29): dedicated cap 10 USDT, 5x isolated, SL+TP on OKX for every trade, daily loss cap 3 USDT
 - Trade H1: SOL-USDT-SWAP SHORT 0.71 contracts at 70.37, SL 71.57, TP 67.98 (OCO live on OKX). Result: closed at stop (SL 71.57 hit), loss about -0.90 USDT incl. fees.
+- Grid G1 (user asked: buy dips / sell rises on a monitored basis, 2026-12-05): OKX native spot grid BTC-USDT, range 39990.5-45095.7, 12 cells, 10 USDT invested, stop-loss trigger 36000 (server-side, runs without me). BTC had just fallen ~29% in 3 days (volatile regime). Backtest: median +2%/30d but mean about -0.3% and worst window -26%; expectation is about flat, not a profit engine.
