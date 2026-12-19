@@ -23,7 +23,7 @@ cannot cover the margin. Paper trades use the same 0.14% round-trip cost as the 
 Hosts that stay awake: `bot.py` runs the engine in a background loop (every 60 s). Hosts that sleep: run `python tick.py` from a scheduler.
 
 ## Menu (no typed commands)
-Everything is an inline button: link account, amount, method, mode, start/pause, status, positions, report, why (Auto), close-all and log-out (both ask to confirm), language, disclaimer. Every answer has a "Main menu" button; free text opens the menu; live confirmation is a button.
+The whole UI is a persistent bottom keyboard (reply keyboard, like the other bots of this project), not inline buttons in the chat: link account, amount (10/20/50/75/100 or other), method, mode, start/pause, live prices (auto-refreshing message), status, positions, report, why (Auto), close-all and log-out (both ask to confirm), language, disclaimer. Every answer re-sends the keyboard; free text opens the menu; live confirmation is a button. The bot generates and executes its own signals every minute (engine loop) and sends a daily summary after 18:00 UTC.
 
 ## Commands (shortcuts only)
 `/start` disclaimer + consent · `/connect` OKX link + code · `/amount` · `/strategy` · `/mode` (paper default; live is gated) · `/resume` `/pause` ·
