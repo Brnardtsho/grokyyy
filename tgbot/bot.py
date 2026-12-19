@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -124,11 +125,37 @@ async def cmd_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     S().log(uid, "login_started")
     minutes = max(1, int(info.get("expiresIn", 600)) // 60)
-    await reply(update, t(L, "login_intro", url=info["verificationUri"], code=info["userCode"], minutes=minutes))
-    old = _login_tasks.pop(uid, None)
-    if old:
-        old.cancel()
-    _login_tasks[uid] = asyncio.create_task(_poll_login(ctx.application, uid, update.effective_chat.id))
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(t(L, "check_btn"), callback_data="chk:login")]])
+    await reply(update, t(L, "login_intro", url=info["verificationUri"], code=info["userCode"], minutes=minutes), kb)
+    if not config.WEBHOOK_URL:   # background polling only where the process stays awake; webhook hosts use the button
+        old = _login_tasks.pop(uid, None)
+        if old:
+            old.cancel()
+        _login_tasks[uid] = asyncio.create_task(_poll_login(ctx.application, uid, update.effective_chat.id))
+
+
+async def on_check(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    L = lang_of(uid)
+    if not consented(uid):
+        await q.answer()
+        return
+    try:
+        st = await okx.login_status(uid)
+    except okx.OkxError:
+        await q.answer(t(L, "error"), show_alert=True)
+        return
+    if st == "logged_in":
+        await q.answer()
+        S().set(uid, connected=1)
+        S().log(uid, "connected")
+        await reply(update, t(L, "login_ok"))
+    elif st == "pending":
+        await q.answer(t(L, "not_yet"), show_alert=True)
+    else:
+        await q.answer()
+        await reply(update, t(L, "login_timeout"))
 
 
 # ---------- amount ----------
@@ -347,7 +374,7 @@ async def _health_server(port: int):
 
 
 async def _post_init(app: Application):
-    if config.HEALTH_PORT:
+    if config.HEALTH_PORT and not config.WEBHOOK_URL:
         app.create_task(_health_server(config.HEALTH_PORT))
 
 
@@ -359,6 +386,7 @@ def build_app() -> Application:
                      ("mode", cmd_mode), ("status", cmd_status), ("pause", cmd_pause), ("resume", cmd_resume),
                      ("panic", cmd_panic), ("logout", cmd_logout), ("lang", cmd_lang), ("help", cmd_start)]:
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CallbackQueryHandler(on_check, pattern=r"^chk:login$"))
     app.add_handler(CallbackQueryHandler(on_consent, pattern=r"^consent:"))
     app.add_handler(CallbackQueryHandler(on_amount, pattern=r"^amt:"))
     app.add_handler(CallbackQueryHandler(on_mode, pattern=r"^mode:"))
@@ -372,7 +400,16 @@ def main():
     logging.getLogger("httpx").setLevel(logging.WARNING)  # the Telegram token is part of request URLs: keep it out of logs
     if not config.TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
-    build_app().run_polling(drop_pending_updates=True)
+    app = build_app()
+    if config.WEBHOOK_URL:
+        if len(config.WEBHOOK_SECRET) < 16:
+            raise SystemExit("WEBHOOK_SECRET (16+ chars) is required in webhook mode")
+        port = int(os.getenv("PORT", "8080"))
+        app.run_webhook(listen="0.0.0.0", port=port, url_path=config.WEBHOOK_SECRET,
+                        webhook_url=f"{config.WEBHOOK_URL}/{config.WEBHOOK_SECRET}", secret_token=config.WEBHOOK_SECRET,
+                        drop_pending_updates=False)
+    else:
+        app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":

@@ -27,5 +27,8 @@ MAX_AMOUNT = float(os.getenv("MAX_AMOUNT", "1000"))
 
 DISCLAIMER_VERSION = "2026-12-19-v1"
 HEALTH_PORT = int(os.getenv("PORT", os.getenv("HEALTH_PORT", "0")) or 0)  # >0 => tiny HTTP health endpoint (Render keep-alive)
+# Webhook mode (for hosts that sleep when idle, e.g. Ample): set WEBHOOK_URL (public https base) and WEBHOOK_SECRET.
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 LOGIN_POLL_SECONDS = 5
 LOGIN_TIMEOUT_SECONDS = 600
