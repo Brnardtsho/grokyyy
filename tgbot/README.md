@@ -49,7 +49,7 @@ python -m unittest tests/test_all.py
 Needs the OKX CLI on the machine: `npm i -g @okx_ai/okx-trade-cli` (downloads `okx-auth` for linux-arm64/x64).
 
 ## Deploy (free, does not sleep): Oracle Cloud Always Free
-See `deploy/`. `sudo bash deploy/install-oracle.sh` installs Docker, creates `/var/lib/okxbot` (700) and the compose
+See `deploy/`. `sudo TELEGRAM_BOT_TOKEN=... ADMIN_IDS=... bash deploy/install-vm.sh` installs Docker, creates `/var/lib/okxbot` (700) and the compose
 project; fill `deploy/bot.env` (copy of `bot.env.example`), run the script again. Update manually after reviewing the diff.
 Do not use Render's free tier for this bot: it sleeps after 15 minutes and its 750 free hours are shared by the account.
 
@@ -67,4 +67,4 @@ Do not use Render's free tier for this bot: it sleeps after 15 minutes and its 7
   (`WEBHOOK_URL`, `WEBHOOK_SECRET`): Telegram's request wakes it. The login check is a button, not a background poll.
 - Still needed to go live: a new bot token from @BotFather delivered **without pasting it in a chat**, then
   `ample service start` (kind web, public) with `TELEGRAM_BOT_TOKEN`, `WEBHOOK_URL`, `WEBHOOK_SECRET`, `ADMIN_IDS`, `LIVE_ENABLED=false`.
-- Oracle Always Free is still the better long-term home (no sleep, persistent disk): see `deploy/install-oracle.sh`.
+- Oracle Always Free is still the better long-term home (no sleep, persistent disk): see `deploy/install-vm.sh`.
