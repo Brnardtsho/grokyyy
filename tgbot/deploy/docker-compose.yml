@@ -1,0 +1,18 @@
+# One small always-on container. Long polling: no inbound ports, no domain, no reverse proxy needed.
+name: okxbot
+services:
+  bot:
+    build: ..
+    restart: unless-stopped
+    env_file: ./bot.env            # created from bot.env.example; never committed
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - /var/lib/okxbot:/data      # per-user OAuth state + SQLite; keep this directory private (chmod 700)
+    mem_limit: 384m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
