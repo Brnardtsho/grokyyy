@@ -60,3 +60,11 @@ Do not use Render's free tier for this bot: it sleeps after 15 minutes and its 7
   (profit factor >= 1.3 in at least 2 of 3 windows after fees, drawdown <= 25%) **and** the paper test.
 - **Phase 4:** live with a tiny cap for the operator only, then decide about wider access (needs legal review: running
   automated trading for other people's accounts may be a regulated activity in some countries).
+
+## Current hosting (2026-12-19): Ample server `okxbot` (1 vCPU / 1 GB, x86_64)
+- Set up with `deploy/ample-setup.sh` (Node 22 + OKX CLI + bot + venv under `/srv/okxbot`, data in `/var/lib/okxbot`). Verified there: unit tests pass and the OKX link+code login works.
+- The plan gives only 50 "background hours" a month and idle servers freeze after 60 s, so the bot runs in **webhook mode**
+  (`WEBHOOK_URL`, `WEBHOOK_SECRET`): Telegram's request wakes it. The login check is a button, not a background poll.
+- Still needed to go live: a new bot token from @BotFather delivered **without pasting it in a chat**, then
+  `ample service start` (kind web, public) with `TELEGRAM_BOT_TOKEN`, `WEBHOOK_URL`, `WEBHOOK_SECRET`, `ADMIN_IDS`, `LIVE_ENABLED=false`.
+- Oracle Always Free is still the better long-term home (no sleep, persistent disk): see `deploy/install-oracle.sh`.
