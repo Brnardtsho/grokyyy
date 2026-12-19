@@ -1,14 +1,32 @@
-# OKX trading Telegram bot (Phase 1)
+# OKX trading Telegram bot
 
-A Telegram bot that links a user's OKX account with an **OAuth link + code** (no password, no API key),
-lets them pick an allocation (10 / 20 / 50 / 75 / 100 USDT, or a custom amount), and is the place where
-automated strategies will run. **Phase 1 contains no trading engine.** It is onboarding, consent, safety
-commands and read-only status. Real trading is gated off by default.
+A Telegram bot that links a user's OKX account with an **OAuth link + code** (no password, no API key), lets them pick an
+allocation (10 / 20 / 50 / 75 / 100 USDT or a custom amount) and a **trading method**, and then trades automatically by programmed rules.
+Real-money trading is **gated off by default** (`LIVE_ENABLED=false`): everyone starts in paper mode.
 
-> Risk: this is an experimental robot. Nothing here guarantees profit and users can lose money.
-> None of the strategies researched in this repository has shown a stable, validated edge yet.
+> Risk: this is an experimental robot. Nothing here guarantees profit and users can lose money. Only one of the researched strategies
+> (daily trend) passed the fixed backtest rule, it trades rarely, and its yearly return is small.
 
-## What works now
+## Methods the user can choose (`/strategy`)
+| Method | Rules | Evidence (3 y OKX data, after fees) | Risk per trade |
+|---|---|---|---|
+| 📈 **Trend** (`strategies/trend.py`) | daily Donchian 55/20 on BTC, ETH, SOL; stop 2xATR; exit on 20-day channel | the only one that passed (BTC, ETH); 3-7 trades per window | 1.5%, leverage <= 3x |
+| 🎰 **Meme breakout** (`strategies/lottery.py`) | 20-day closing high on 2x volume, 11 liquid meme perps, stop 8%, exit below EMA10 | weak: ~30% win rate, median trade loses, lost money in 2026, survivor-biased list | 0.5%, leverage <= 2x |
+| 🤖 **Auto** (`regime.py`) | enables Trend when BTC ADX14 >= 25 or a trend signal exists; enables Meme breakout only with a signal and BTC above its daily EMA50; otherwise stays in cash | rules are simple and public (not a trained model); `/why` explains each decision | as the chosen method |
+
+## Engine (`engine.py`)
+`engine.tick()` evaluates every active user once (bounded parallelism). For each user: (1) manage open positions (paper: simulate stop/take-profit on
+closed hourly candles; live: reconcile with the exchange, apply channel exits), (2) risk gates (daily loss cap 5%, kill switch at 15% drawdown: close all and pause),
+(3) look for fresh signals (only within 18 h of the daily close, once per bar and instrument) and open positions sized by `risk.size_trade`.
+A live order always carries an exchange-side stop loss, never touches an instrument where the user already has a position, and is skipped if the available balance
+cannot cover the margin. Paper trades use the same 0.14% round-trip cost as the backtests.
+Hosts that stay awake: `bot.py` runs the engine in a background loop (every 60 s). Hosts that sleep: run `python tick.py` from a scheduler.
+
+## Commands
+`/start` disclaimer + consent · `/connect` OKX link + code · `/amount` · `/strategy` · `/mode` (paper default; live is gated) · `/resume` `/pause` ·
+`/status` · `/positions` · `/report` · `/why` (Auto reasoning) · `/panic` (stop + close all) · `/logout` (revoke + delete data) · `/lang` · `/disclaimer`.
+
+## Command details
 | Command | What it does |
 |---|---|
 | `/start` | shows the disclaimer; the user must accept before anything else works |
