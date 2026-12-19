@@ -22,7 +22,10 @@ A live order always carries an exchange-side stop loss, never touches an instrum
 cannot cover the margin. Paper trades use the same 0.14% round-trip cost as the backtests.
 Hosts that stay awake: `bot.py` runs the engine in a background loop (every 60 s). Hosts that sleep: run `python tick.py` from a scheduler.
 
-## Commands
+## Menu (no typed commands)
+Everything is an inline button: link account, amount, method, mode, start/pause, status, positions, report, why (Auto), close-all and log-out (both ask to confirm), language, disclaimer. Every answer has a "Main menu" button; free text opens the menu; live confirmation is a button.
+
+## Commands (shortcuts only)
 `/start` disclaimer + consent · `/connect` OKX link + code · `/amount` · `/strategy` · `/mode` (paper default; live is gated) · `/resume` `/pause` ·
 `/status` · `/positions` · `/report` · `/why` (Auto reasoning) · `/panic` (stop + close all) · `/logout` (revoke + delete data) · `/lang` · `/disclaimer`.
 
