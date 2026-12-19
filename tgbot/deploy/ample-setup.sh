@@ -5,9 +5,9 @@ set -eu
 REF="${REF:-claude/okx-automated-trading-44ok84}"
 NODE_VER="${NODE_VER:-v22.12.0}"
 mkdir -p /opt/okx /srv/okxbot /var/lib/okxbot
-if [ ! -x /opt/node/bin/node ]; then
-  curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" -o /tmp/node.tar.xz
-  mkdir -p /opt/node && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 && rm -f /tmp/node.tar.xz
+if [ ! -x /opt/node/bin/node ]; then rm -rf /opt/node
+  curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.gz" -o /tmp/node.tgz
+  mkdir -p /opt/node && tar -xzf /tmp/node.tgz -C /opt/node --strip-components=1 && rm -f /tmp/node.tgz
 fi
 export PATH=/opt/node/bin:$PATH
 if [ ! -x /opt/okx/.okx/bin/okx-auth ]; then
