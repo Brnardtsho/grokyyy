@@ -113,6 +113,15 @@ class GridEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([x for x in self.store.open_positions(1) if x["strategy"] == "grid"])
         self.assertTrue(any("short-grid" in m for _, m in self.notes.msgs))
 
+    async def test_okx_minimum_investment_blocks_an_undersized_grid(self):
+        async def big_min(inst, lo, hi, n, lev):
+            return 500.0
+        self.md.grid_min_investment = big_min
+        make_user(self.store, amount=1000.0, strategy="auto")
+        await engine.tick(self.store, self.notes, self.md, self.now)
+        self.assertFalse([x for x in self.store.open_positions(1) if x["strategy"] == "grid"])
+        self.assertTrue(any("550" in m for _, m in self.notes.msgs))                         # min x 1.1 headroom is shown to the user
+
     async def test_live_grid_creates_and_stops_on_kill_switch(self):
         calls = []
 
@@ -143,3 +152,40 @@ class GridEngineTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GridKillSwitchPnlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_grid_loss_is_booked_not_zero(self):
+        import engine, gridbot
+        calls = []
+
+        class FakeOkx:
+            async def grid_stop(self, uid, inst, algo): calls.append(("stop", algo))
+            async def grid_details(self, uid, algo): return {"state": "stopped", "pnl": -2.5}
+
+        saved = engine.okx
+        engine.okx = FakeOkx()
+        try:
+            pos = {"inst": "BTC-USDT-SWAP", "side": "short", "entry": 100.0, "notional": 50.0, "opened_ts": 0,
+                   "reason_open": gridbot.grid_tag("A1", 95, 108, 10)}
+            pnl = await engine._grid_stop_pnl(None, 1, pos, True, 104.0)
+            self.assertEqual(pnl, -2.5)
+            self.assertEqual(calls, [("stop", "A1")])
+        finally:
+            engine.okx = saved
+
+    async def test_failed_stop_raises_so_the_record_stays_open(self):
+        import engine, gridbot
+
+        class FakeOkx:
+            async def grid_stop(self, uid, inst, algo): raise RuntimeError("okx down")
+
+        saved = engine.okx
+        engine.okx = FakeOkx()
+        try:
+            pos = {"inst": "BTC-USDT-SWAP", "side": "short", "entry": 100.0, "notional": 50.0, "opened_ts": 0,
+                   "reason_open": gridbot.grid_tag("A1", 95, 108, 10)}
+            with self.assertRaises(RuntimeError):
+                await engine._grid_stop_pnl(None, 1, pos, True, 104.0)
+        finally:
+            engine.okx = saved

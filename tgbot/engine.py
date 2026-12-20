@@ -159,6 +159,25 @@ async def manage_grid(store, md, notify: Notify, u: dict, pos: dict, live: bool,
         await _close(store, notify, L, pos, price, "grid time stop", estimated=True, pnl=det["pnl"])
 
 
+async def _grid_stop_pnl(md, uid: int, pos: dict, live: bool, price: float) -> float:
+    """Stop a grid (live) and return its realised P&L, so the kill switch and the daily cap never book a grid loss as zero.
+    Live: OKX's own figure after the stop; paper: the same hourly replay as manage_grid; fallback: a full short at the current price."""
+    g = gridbot.parse_tag(pos.get("reason_open") or "")
+    if live and g and g["algo"] != "paper":
+        await okx.grid_stop(uid, pos["inst"], g["algo"])        # a failed stop raises: the record stays open and the next tick retries
+    try:
+        if live and g and g["algo"] != "paper":
+            return float((await okx.grid_details(uid, g["algo"]))["pnl"])
+        if g:
+            bars = [c for c in await md.candles(pos["inst"], "1H", 200) if c.ts + HOUR_MS > pos["opened_ts"]]
+            if bars:
+                frac, _ = gridbot.simulate_short(bars, pos["entry"], g["lo"], g["hi"], g["n"])
+                return frac * pos["notional"]
+    except Exception as e:
+        log.warning("grid pnl lookup failed, using an estimate: %s", e)
+    return pnl_of(pos, price)
+
+
 async def _open_grid(store, md, notify: Notify, u: dict, strat, sig, live: bool, open_pos: list[dict], alloc: float, price: float) -> bool:
     """Place a short contract grid. Sized so that hitting its stop loses at most MAX_GRID_LOSS_PCT of the user's whole amount."""
     uid, L = u["tg_id"], u["lang"]
@@ -168,9 +187,15 @@ async def _open_grid(store, md, notify: Notify, u: dict, strat, sig, live: bool,
     notional = min(alloc * gridbot.LEV - sum(p["notional"] for p in open_pos if p["strategy"] == "grid"),
                    risk.MAX_GRID_LOSS_PCT * float(u["amount"]) / dist)
     margin = notional / gridbot.LEV
-    if margin < gridbot.MIN_MARGIN_USDT:
+    need = gridbot.MIN_MARGIN_USDT
+    asker = getattr(md, "grid_min_investment", None)          # OKX's real minimum depends on the instrument, the range and the cell count
+    if asker is not None:
+        got = await asker(sig.inst, lo, hi, n, gridbot.LEV)
+        if got:
+            need = got * 1.1                                  # 10% headroom: the price moves between the quote and the order
+    if margin < need:
         store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
-        await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_grid_too_small", min=f"{gridbot.MIN_MARGIN_USDT:g}")))
+        await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_grid_too_small", min=f"{need:.1f}")))
         return False
     ok, gate = risk.order_allowed(sig.inst, gridbot.LEV, len(open_pos), has_stop_loss=True)
     if not ok:
@@ -351,13 +376,13 @@ async def process_user(store, md, notify: Notify, u: dict, sigs: dict, decision,
     if risk.kill_switch(peak, equity):                    # -15% from peak: close everything and stop
         for p in store.open_positions(uid):
             try:
-                if live and p["strategy"] == "grid":
-                    g = gridbot.parse_tag(p.get("reason_open") or "")
-                    if g and g["algo"] != "paper":
-                        await okx.grid_stop(uid, p["inst"], g["algo"])
+                px = await md.last_price(p["inst"])
+                grid_pnl = None
+                if p["strategy"] == "grid":
+                    grid_pnl = await _grid_stop_pnl(md, uid, p, live, px)
                 elif live:
                     await okx.close_position(uid, p["inst"], await okx.pos_mode(uid), p["side"])
-                await _close(store, notify, L, p, await md.last_price(p["inst"]), "kill switch", pnl=0.0 if p["strategy"] == "grid" else None)
+                await _close(store, notify, L, p, px, "kill switch", pnl=grid_pnl)
             except Exception as e:
                 log.warning("kill close failed: %s", e)
         store.set(uid, paused=1)
