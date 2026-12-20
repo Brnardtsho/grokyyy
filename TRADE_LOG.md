@@ -76,3 +76,5 @@ Rationale #2: 1H pullback short per strategy notes (px<EMA20<EMA50, RSI1H 51), s
 - Grid G2 (user instruction 2026-12-05: use the remaining funds on gold): OKX native spot grid XAUT-USDT, range 3637.3-3862.3, 8 cells, 60 USDT invested, server-side stop-loss 3528.2. Backtest on XAU 1H (20 months): median +1.0%/30d, mean about -0.1 to -0.3%, worst month -5% (with stop), recent third weaker. User declined SOL/XRP grids.
 
 ## 2026-12-19 quick-trade experiment (user-requested): PEPE-USDT-SWAP long, 3x isolated, market entry ~4.156e-06, exchange-side OCO SL 4.0936e-06 / TP 4.2599e-06, max planned loss ~1 USDT (1.5% of equity). Unvalidated idea (1H momentum after +9% day); outcome: closed by the exchange stop at ~4.1e-06 (17:25 UTC), loss about -0.96 USDT incl. fees (within the planned ~1 USDT). Experiment result: loss; no further quick trades without approval.
+
+## 2026-12-20 live-path verification (bot code, owner account): PEPE-USDT-SWAP smallest contract (0.1) long with stop+TP attached, read back, closed. Order 0.9s, close 0.9s. Cost about 0.01 USDT. Account flat afterwards.
