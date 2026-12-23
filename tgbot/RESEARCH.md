@@ -1,40 +1,87 @@
-# Strategy research (2026-12-19)
+# OKX bot strategy research (2026-12-21)
 
-How the bot's methods were chosen. Re-run with `python -m backtest.run` (or the "OKX bot research" workflow); every number below
-comes from that run on public OKX perpetual-swap candles. Nothing here promises future profit.
+This report is the successful GitHub Actions walk-forward run for commit `1b346807ee6c000ba3edcf8bf578071f8c76791e`. It reruns the simulator after the professional risk-engine update. It is historical research, not a live result or a promise of future profit.
 
-## What published research says (and what we took from it)
-- **Trend / time-series momentum with a volatility trailing stop** is the crypto effect that survives costs most often. In
-  [arXiv 2602.11708](https://arxiv.org/html/2602.11708v1) (2022-2024 out of sample, Binance perps, fees + slippage + funding) the ATR trailing
-  stop was the most valuable part (removing it cut Sharpe 2.41 -> 1.68 and deepened drawdown to -22%); good results sat on a broad plateau
-  for a 2.0-3.5 x ATR stop, and medium bars (6H) beat 1H and 1D. Our method: momentum + 2.5 x ATR trailing stop on 4H bars.
-- **Cross-sectional (rank-the-coins) momentum is fragile**: a careful re-check ([arXiv 2611.01951](https://arxiv.org/pdf/2611.01951)) found the
-  headline factor's Sharpe falls to about zero after fixing data errors, and net returns depend on fee level and illiquid coins. We do not rank coins.
-- **Classic oscillator rules (RSI, Bollinger) usually fail after fees** in crypto. We tested RSI(2) mean reversion anyway: it lost in 4 of 5 years.
+## Research design
 
-## Test design (fixed before looking at results)
-- Signal on a bar's close, filled at the **next bar's open**; stop checked first inside each bar, a gap through the stop fills at the open.
-- Costs: 0.07% per side (taker fee + slippage) and 0.01% funding per 8 h charged on all open positions; second run at 0.12% per side.
-- Sizing: the bot's own `risk.size_trade` on a fixed 1000 USDT allocation, at most 3 open positions, leverage cap 3x.
-- Windows: each calendar year 2022 (crash), 2023, 2024, 2025, 2026; open trades are closed at each window end.
-- Pass rule: profit factor >= 1.3 in at least 3 of 5 years, max drawdown <= 25% over 2022-2026, still profitable at the higher cost.
+- Public OKX perpetual-swap OHLCV candles; separate calendar-year windows 2022, 2023, 2024, 2025 and 2026.
+- Signal at a closed candle; enter at the next candle open. Stops are checked before targets inside a candle; gaps through a stop fill at the next open.
+- Legacy standalone-strategy cost scenario: 0.07% per side for fees plus slippage, and a conservative one-sided 0.01% funding charge every eight hours on open positions. Stress scenario: 0.12% per side. These older single-strategy results do not credit funding receipts. The new shared-capital portfolio replay uses actual signed `realizedRate` settlements when observed, and a separately counted one-sided fallback at the inferred settlement cadence.
+- The current simulator uses the same BTC daily regime classifier and confidence-derived risk scale, cost-inclusive sizing, 3% aggregate portfolio stop-risk budget and 3x gross-exposure ceiling as the current engine. It keeps a fixed 1,000 USDT allocation; total five-year return is a simple return on that fixed allocation, not a compounded CAGR.
+- Pass rule: PF >= 1.3 in at least three of five years, full-window maximum drawdown <=25%, and positive return under the higher-cost scenario.
+- The backtest uses current listed instrument histories and does not include delisted assets in a historical constituent universe. Survivorship and strategy-selection bias remain limitations.
 
-## Results (return % on the allocation, 2022-2026)
-| candidate | trades | win % | PF | 5y return % | max DD % | high-cost 5y % | years PF>=1.3 | pass |
-|---|---|---|---|---|---|---|---|---|
-| **4H momentum + BTC regime filter (offered as "Pro")** | 945 | 32 | 1.38 | 116.8 | 20.0 | 100.4 | 4/5 | yes |
-| 4H momentum, no filter | 1279 | 32 | 1.38 | 154.9 | 16.6 | 132.5 | 2/5 | no |
-| 4H momentum, BTC/ETH/SOL only | 896 | 32 | 1.47 | 187.3 | 18.4 | 164.7 | 2/5 | no |
-| 1D momentum, 10 coins | 233 | 30 | 1.70 | 62.0 | 21.0 | 60.0 | 4/5 | yes |
-| 1D Donchian trend (existing "Trend") | 79 | 42 | 2.89 | 116.8 | 24.4 | 115.3 | 3/5 | yes |
-| RSI(2) mean reversion | 132 | 55 | 0.52 | -11.1 | 11.9 | -12.0 | 0/5 | no |
+## Current walk-forward results
 
-Per year, Pro: 2022 +20.8%, 2023 +24.0%, 2024 +32.3%, 2025 +19.5%, 2026 +23.7% (max drawdown inside a year up to 26%).
-Every 4H momentum variant was profitable in all five years; we offer the one that passed the fixed rule rather than the best-looking one.
+| Candidate | Bar | Trades | Win % | PF | Total return % | Mean annual %* | Max DD % | Sharpe | High-cost return % | Years PF >= 1.3 | Pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Trend — Donchian 55/20, BTC/ETH/SOL | 1D | 79 | 42 | 2.79 | 61.2 | 12.3 | 15.1 | 0.73 | 59.6 | 4/5 | Yes |
+| Momentum — 10 coins, long/short, ATR trail | 1D | 233 | 30 | 1.56 | 24.2 | 4.9 | 13.5 | 0.56 | 22.9 | 4/5 | Yes |
+| Momentum + BTC regime filter | 1D | 213 | 25 | 1.38 | 15.9 | 3.2 | 11.9 | 0.38 | 14.8 | 2/5 | No |
+| Momentum long-only | 1D | 147 | 20 | 1.48 | 15.6 | 3.1 | 8.8 | 0.44 | 14.7 | 2/5 | No |
+| Momentum core — BTC/ETH/SOL | 1D | 174 | 28 | 1.76 | 41.6 | 8.4 | 14.1 | 0.83 | 39.8 | 3/5 | Yes |
+| Momentum — 10 coins | 4H | 1,279 | 32 | 1.22 | 47.4 | 9.5 | 13.8 | 0.66 | 33.9 | 2/5 | No |
+| Pro — 4H momentum + BTC regime filter | 4H | 945 | 32 | 1.34 | 54.5 | 11.0 | 16.0 | 0.74 | 44.8 | 3/5 | Yes |
+| Momentum core — BTC/ETH/SOL | 4H | 897 | 32 | 1.34 | 71.5 | 14.4 | 12.5 | 0.86 | 56.8 | 3/5 | Yes |
+| RSI(2) mean reversion | 1D | 132 | 55 | 0.57 | -4.1 | -0.8 | 4.6 | -0.74 | -4.4 | 1/5 | No |
+| Trend + momentum | 1D | 224 | 31 | 1.37 | 17.4 | 3.5 | 14.2 | 0.40 | 16.1 | 3/5 | Yes |
 
-## Honest limits
-- About ten variants were tested, so the best of them looks better than its true expectation (selection bias). The consistency of the
-  whole 4H family across very different years is the main reason for confidence, not the top number.
-- Only about a third of trades win; long runs of small stopped losses are normal.
-- Backtests ignore order-book depth for larger sizes, exchange outages and liquidation mechanics; funding is charged, never credited.
-- Next step before any real money: a forward paper run of several weeks in the bot's paper mode. Real trading stays off (`LIVE_ENABLED=false`).
+*Mean annual return is the five-year simple return divided by five; it is not an annualized compound return.
+
+## Calendar-year results
+
+Values are `return % / profit factor / max drawdown %`.
+
+| Candidate | 2022 | 2023 | 2024 | 2025 | 2026 |
+|---|---|---|---|---|---|
+| Trend Donchian | 2.9 / 1.33 / 8.2 | 23.4 / 3.45 / 14.1 | 8.3 / 2.10 / 15.2 | 1.2 / 1.18 / 6.3 | 14.5 / 5.40 / 5.9 |
+| Pro 4H + BTC filter | 6.3 / 1.24 / 7.0 | 12.5 / 1.38 / 8.9 | 25.1 / 1.79 / 18.1 | 1.6 / 1.05 / 7.7 | 10.6 / 1.31 / 10.3 |
+| 4H momentum core | -7.0 / 0.83 / 12.0 | 39.5 / 1.93 / 11.8 | 17.5 / 1.43 / 10.9 | -1.6 / 0.96 / 9.1 | 23.4 / 1.58 / 12.9 |
+| 1D momentum core | 5.5 / 1.62 / 6.2 | 22.8 / 3.29 / 10.1 | 4.9 / 1.28 / 16.9 | 2.1 / 1.21 / 6.6 | 11.0 / 2.41 / 5.9 |
+
+## Automatic promotion policy
+
+The historical `Pass` column above records the legacy research screen; it is not an instruction to enable a strategy. In particular, Pro 4H's 3/5 annual PF result (2022 and 2025 below 1.30) does not meet the new four-of-five-year promotion requirement. The new portfolio challenger is assessed independently in every current research run.
+
+A candidate can enter Auto only when all predeclared historical conditions pass: at least 200 full-sample trades; full-sample PF >= 1.30 and max drawdown <= 20%; PF >= 1.30 in at least four of five calendar years; high-cost PF >= 1.15 with positive return; low-liquidity stress has at least 100 trades, PF >= 1.15 and positive return; and the 2025-2026 robustness holdout has at least 100 trades, PF >= 1.30 and positive return. The 2025-2026 period is a robustness holdout, not a pristine blind out-of-sample dataset.
+
+The daily GitHub Actions workflow publishes `strategy_promotion_policy.json` only after the unit suite and complete walk-forward run succeed. The bot then requires a separate 100-trade Pro paper-forward sample (PF >= 1.30, net positive, max drawdown <= 10%), a latest-50 PF >= 1.10 with positive net P&L, and lifetime PF >= 1.15 with both realized and marked-to-market drawdown <= 12%. After activation it automatically removes the sleeve if latest-50 PF falls below 1.0 or net P&L turns negative, lifetime PF falls below 1.05, realized or marked-to-market drawdown exceeds 15%, or the policy/observer becomes stale.
+
+This governor is deterministic and evidence-based; it does not claim to be a trained neural network. It never changes per-user mode, login, capital, consent or start state. It only adds/removes the strategy sleeve for users who already chose Auto, with all existing position sizing and live safety gates unchanged. A missing, failed or stale research run fails closed and leaves the candidate out of Auto.
+
+## Interpretation and operating implications
+
+- **Trend is the strongest quality result in this run:** PF 2.79, 15.1% maximum drawdown and positive higher-cost return. Its sample is only 79 trades, so the attractive PF must be treated cautiously.
+- **Pro passes the predeclared rule but is not a high-confidence statistical edge yet:** 945 trades, PF 1.34, 16.0% maximum drawdown and 44.8% higher-cost five-year return. The annual PF fell below 1.3 in 2022 and 2025; the filter is not uniformly effective.
+- The 4H core momentum variant has the highest five-year return among the listed 4H variants and a lower drawdown than Pro, but it lost in 2022 and 2025. It should remain a research candidate, not silently replace the user-facing Pro method.
+- Daily BTC-regime filtering did not pass for the 1D 10-coin variant; do not assume a filter always improves a strategy.
+- RSI(2) mean reversion remains rejected.
+- These results support controlled paper-forward validation, not automatic increases in leverage or allocations. Use low allocations and compare realized fills, funding, fees and slippage against the simulator before expanding.
+
+## Shared-capital Auto portfolio replay (2026-12-21)
+
+The research workflow now runs a mixed-timeframe 1D/4H portfolio replay in addition to the legacy single-strategy replays. It reuses the strategy implementations, BTC regime classifier and live risk sizing rules, and applies one common portfolio stop-risk budget, one gross-exposure ceiling and the maximum open-position limit across all sleeves. The core candidates are:
+- **Current Auto OHLCV core:** Trend + Meme breakout, with dynamic allocation only to sleeves with a contemporaneous eligible signal.
+- **Auto + Pro research candidate:** the same core plus 4H Pro as a challenger. This is a research candidate, not automatically promoted to live Auto.
+
+The simulator enters/exits at the next bar open, checks stop gaps against the opening price, estimates spread from the last completed candle's range, estimates market impact from order size versus prior rolling quote volume, caps participation, simulates partial fills and rejects very small fills. It charges taker fees and funding and includes higher-cost and lower-liquidity stress runs. Metrics include expectancy, PF, max drawdown, Sharpe, Sortino, Calmar, partial-fill/rejection counts, fee/funding/slippage estimates, per-strategy results and daily realized-P&L correlation. The 2025-2026 window is reported separately as a chronological holdout for this portfolio simulator. It is not a pristine blind test: the standalone strategy research previously inspected this period, so interpretation must account for that selection history. OKX's public funding-history endpoint is limited to three months. The simulator uses the actual `realizedRate` field at its exact settlement timestamp; it never treats the predicted `fundingRate` as a settled value. Outside the observed window, it charges a conservative one-sided cost at the instrument's inferred settlement cadence (8h default when there are no observed timestamps). History rows missing `realizedRate` are also charged the fallback. The report distinguishes actual settlements from fallback events.
+
+**Forward dataset collection:** While the bot engine is running with active users, it now records a non-user-specific market context snapshot every five minutes (funding, OI, OI change, bid/ask spread, executable-side depth and book timestamp), Auto decisions and weights, current public Copy-leader position snapshots and the followed-leader selection, plus native Grid opportunity parameters. This builds a point-in-time SQLite research dataset without storing credentials or private account data. The collector runs asynchronously so it cannot delay stop reconciliation or position management.
+
+**Coverage boundary:** Copy-trader decisions cannot be replayed point-in-time from a current public leaderboard/history response, and a native OKX Grid's complete internal order/fill path is not in the OHLCV archive. These sleeves are therefore excluded from historical portfolio pass/fail rather than fabricated. They need timestamped forward snapshots before a future full Auto replay can include them. Historical OHLCV cannot reconstruct historical order-book depth; spread/impact are explicit proxies, not observed L2 execution. This report does not authorize increasing leverage or capital.
+
+## Live-only market intelligence not proven by this OHLCV backtest
+
+Funding crowding, current top-of-book spread and the rolling ten-minute open-interest change are checked by the live signal path. The research data does not provide a reliable point-in-time history of those fields across all tested instruments, so the effect of these live filters is **not represented** in the results above.
+
+After a process restart, each instrument's OI sample needs approximately ten minutes to build. During that warm-up the live signal is blocked; it is not treated as neutral. Continue recording timestamped funding, spread and OI snapshots before attempting a future historical replay of these filters.
+
+## Limitations
+
+- Only a limited set of variants was tested; selection bias remains.
+- The current instrument list reflects instruments available now. Delisted-token survivorship bias is not removed.
+- Candle backtests cannot fully model queue position, order-book depth, partial fills, API outages, liquidation mechanics or the exact execution of native OKX grid bots.
+- Funding is conservatively charged only; actual funding can be positive or negative and varies over time.
+- The Auto confidence score is a deterministic weighted indicator score (ADX 40%, 20-day momentum 35%, EMA alignment 25%, volatility adjusted). It is not a trained neural network or a calibrated probability of profit.
+- The live funding/OI/spread filters remain operational safeguards until timestamped data and out-of-sample validation establish their effect.
+- Past performance does not guarantee future results. This system is experimental and can lose the entire allocated amount.

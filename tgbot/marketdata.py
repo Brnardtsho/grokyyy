@@ -1,6 +1,7 @@
 """Public OKX market data (no credentials). Small TTL cache so one engine tick serves every user."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -100,3 +101,109 @@ async def grid_min_investment(inst: str, lo: float, hi: float, n: int, lev: floa
         return float(d["data"][0]["minInvestmentData"][0]["amt"])
     except Exception:
         return None
+
+
+# A short rolling sample lets the decision engine detect abrupt open-interest contraction.
+from collections import deque
+_oi_samples: dict[str, deque] = {}
+
+
+def seed_oi_samples(inst: str, samples: list[tuple[float, float]]) -> None:
+    """Restore recent point-in-time OI samples after a process restart."""
+    now = time.time()
+    existing = list(_oi_samples.get(inst, ()))
+    merged = {float(ts): float(value) for ts, value in existing
+              if now - float(ts) <= 30 * 60 and float(value) > 0}
+    for ts, value in samples:
+        try:
+            stamp, amount = float(ts), float(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 < amount and now - 30 * 60 <= stamp <= now + 5:
+            merged[stamp] = amount
+    _oi_samples[inst] = deque(sorted(merged.items())[-40:], maxlen=40)
+
+
+def oi_change_10m_pct(inst: str, current_oi: float, now: float | None = None) -> float | None:
+    """Compare with the latest retained observation at least ten minutes old."""
+    now = time.time() if now is None else float(now)
+    if not math.isfinite(current_oi) or current_oi <= 0:
+        return None
+    samples = _oi_samples.get(inst, ())
+    eligible = [(ts, value) for ts, value in samples if ts <= now - 600 and value > 0]
+    if not eligible:
+        return None
+    _, old = max(eligible, key=lambda item: item[0])
+    return (current_oi / old - 1.0) * 100.0
+
+
+def _near_mid_depth_usdt(levels: list, mid: float, ct_val: float, side: str,
+                           band_bps: float = 10.0) -> float:
+    """Quote-currency depth within a narrow band around mid, converted from swap contracts."""
+    if mid <= 0 or ct_val <= 0:
+        return 0.0
+    total = 0.0
+    for level in levels or []:
+        try:
+            px, size = float(level[0]), float(level[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if px <= 0 or size <= 0:
+            continue
+        within = px >= mid * (1 - band_bps / 10_000) if side == "bid" else px <= mid * (1 + band_bps / 10_000)
+        if within:
+            total += px * size * ct_val
+    return total
+
+
+async def derivatives_context(inst: str) -> dict:
+    """Funding, OI, spread and near-mid order-book depth from public OKX endpoints.
+
+    Missing or malformed market microstructure data raises; the live signal path fails closed.
+    Depth is a live snapshot, not a reconstructed historical order book.
+    """
+    import asyncio
+
+    funding_rows, oi_rows, ticker_rows, book_rows = await asyncio.gather(
+        get_ok("/api/v5/public/funding-rate", {"instId": inst}, ttl=20.0),
+        get_ok("/api/v5/public/open-interest", {"instType": "SWAP", "instId": inst}, ttl=30.0),
+        get_ok("/api/v5/market/ticker", {"instId": inst}, ttl=3.0),
+        get_ok("/api/v5/market/books", {"instId": inst, "sz": "20"}, ttl=3.0),
+    )
+    if not funding_rows or not oi_rows or not ticker_rows or not book_rows:
+        raise RuntimeError(f"OKX derivatives/order-book context unavailable for {inst}")
+
+    funding = float(funding_rows[0].get("fundingRate") or 0.0)
+    oi = float(oi_rows[0].get("oi") or 0.0)
+    row = ticker_rows[0]
+    bid, ask = float(row.get("bidPx") or 0.0), float(row.get("askPx") or 0.0)
+    mid = (bid + ask) / 2 if bid > 0 and ask > 0 else 0.0
+    spread_pct = (ask - bid) / mid if mid > 0 and ask >= bid else None
+
+    info = await instrument(inst)
+    ct_val = float(info["ctVal"])
+    book = book_rows[0]
+    bid_depth = _near_mid_depth_usdt(book.get("bids", []), mid, ct_val, "bid")
+    ask_depth = _near_mid_depth_usdt(book.get("asks", []), mid, ct_val, "ask")
+    depth_sum = bid_depth + ask_depth
+    imbalance = (bid_depth - ask_depth) / depth_sum if depth_sum > 0 else None
+
+    now = time.time()
+    samples = _oi_samples.setdefault(inst, deque(maxlen=40))
+    if oi > 0 and (not samples or now - samples[-1][0] >= 45):
+        samples.append((now, oi))
+    oi_change_pct = oi_change_10m_pct(inst, oi, now)
+
+    return {
+        "instrument": inst,
+        "funding_rate": funding,
+        "open_interest": oi,
+        "oi_change_10m_pct": oi_change_pct,
+        "oi_sample_ts": int(samples[-1][0]) if samples else None,
+        "spread_pct": spread_pct,
+        "bid_depth_10bps_usdt": bid_depth,
+        "ask_depth_10bps_usdt": ask_depth,
+        "book_imbalance_10bps": imbalance,
+        "book_timestamp": int(book.get("ts") or now * 1000),
+        "sampled_at": int(now),
+    }

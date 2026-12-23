@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import math
 import time
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
@@ -23,14 +25,46 @@ import copytrade
 import gridbot
 import regime
 import risk
+import intelligence
 from i18n import t
 import signals_feed
+import forward_paper
+import strategy_governor
 from strategies import REGISTRY
 from strategies.base import Signal
+
+_RESEARCH_SNAPSHOT_TASK = None
+_RESEARCH_SNAPSHOT_INTERVAL_MS = 5 * 60_000
 
 log = logging.getLogger("engine")
 okx = okx_client
 Notify = Callable[[int, str], Awaitable[None]]
+_oi_history_seeded_store_id: int | None = None
+
+
+def _seed_oi_history(md, snapshot_store, now_ms: int) -> None:
+    """Warm the 10-minute OI filter from persisted observations once per process/store."""
+    global _oi_history_seeded_store_id
+    if snapshot_store is None or not hasattr(snapshot_store, "research_snapshots") or not hasattr(md, "seed_oi_samples"):
+        return
+    store_id = id(snapshot_store)
+    if _oi_history_seeded_store_id == store_id:
+        return
+    rows = snapshot_store.research_snapshots("market_context", since_ts=now_ms - 20 * 60_000, limit=5000)
+    grouped: dict[str, list[tuple[float, float]]] = {}
+    for row in rows:
+        payload = row.get("payload") or {}
+        try:
+            sample_ts = float(payload.get("oi_sample_ts") or payload.get("sampled_at"))
+            oi = float(payload["open_interest"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if row.get("inst") and sample_ts > 0 and oi > 0:
+            grouped.setdefault(str(row["inst"]), []).append((sample_ts, oi))
+    for inst, samples in grouped.items():
+        md.seed_oi_samples(inst, sorted(samples))
+    _oi_history_seeded_store_id = store_id
+
 
 COST = 0.0014            # paper round-trip cost (fee + slippage), the same figure used in every backtest
 HOUR_MS, DAY_MS = 3_600_000, 86_400_000
@@ -41,17 +75,79 @@ HISTORY = 300            # candles per request (OKX maximum); the backtests use 
 
 
 # ---------------------------------------------------------------- signals
-async def gather_signals(md, now_ms: int) -> dict[str, list]:
-    """Scan every strategy instrument concurrently (a cold scan went from ~6.7 s sequential to well under 1.5 s)."""
+async def gather_signals(md, now_ms: int, snapshot_store=None) -> dict[str, list]:
+    """Scan strategies and persist one deduplicated point-in-time record per signal bar."""
     import asyncio
 
+    try:
+        _seed_oi_history(md, snapshot_store, now_ms)
+    except Exception:
+        log.warning("could not restore recent OI research samples")
+
     async def one(sid, strat, inst):
+        snapshot: dict = {}
         try:
             cs = await md.candles(inst, strat.bar, HISTORY)
             if not cs or now_ms - (cs[-1].ts + BAR_MS[strat.bar]) > FRESH[strat.bar]:
                 return sid, None
-            return sid, strat.signal_from(inst, cs)
+            sig = strat.signal_from(inst, cs)
+            if not sig:
+                return sid, None
+            snapshot = {
+                "strategy": sid, "bar": strat.bar, "side": sig.side,
+                "entry": float(sig.entry), "stop": float(sig.stop),
+                "signal_bar_ts": int(sig.bar_ts), "reason": str(sig.reason)[:240],
+                "signal_generated_at": int(now_ms),
+            }
+            if hasattr(md, "derivatives_context"):
+                context = await md.derivatives_context(inst)
+                if snapshot_store is not None:
+                    try:
+                        sample_key = context.get("oi_sample_ts")
+                        if sample_key:
+                            snapshot_store.record_research_snapshot(
+                                now_ms, "market_context", inst, str(sample_key), context,
+                            )
+                    except Exception:
+                        log.warning("market-context snapshot write failed for %s", inst)
+                allowed, scale, reason = intelligence.evaluate_derivatives_signal(sig.side, context)
+                snapshot.update({"derivatives": context, "allowed": bool(allowed),
+                                 "risk_scale": float(scale), "gate_reason": reason})
+                if not allowed:
+                    if snapshot_store is not None:
+                        try:
+                            snapshot_store.record_research_snapshot(
+                                now_ms, "strategy_signal", inst,
+                                f"{sid}:{strat.bar}:{int(sig.bar_ts)}", snapshot,
+                            )
+                        except Exception:
+                            log.warning("research snapshot write failed for %s", inst)
+                    log.info("signal blocked by derivatives intelligence %s %s: %s", inst, sig.side, reason)
+                    return sid, None
+                sig.risk_scale = scale
+            if snapshot_store is not None:
+                try:
+                    snapshot_store.record_research_snapshot(
+                        now_ms, "strategy_signal", inst,
+                        f"{sid}:{strat.bar}:{int(sig.bar_ts)}", snapshot,
+                    )
+                except Exception:
+                    log.warning("research snapshot write failed for %s", inst)
+            return sid, sig
         except Exception as e:  # one bad instrument must not stop the rest
+            if snapshot_store is not None and snapshot:
+                snapshot.update({
+                    "allowed": False, "risk_scale": 0.0,
+                    "gate_reason": "market_context_unavailable",
+                    "error": str(e)[:240],
+                })
+                try:
+                    snapshot_store.record_research_snapshot(
+                        now_ms, "strategy_signal", inst,
+                        f"{sid}:{strat.bar}:{int(snapshot.get('signal_bar_ts') or 0)}", snapshot,
+                    )
+                except Exception:
+                    log.warning("failed to persist blocked signal for %s", inst)
             log.warning("signal scan %s failed: %s", inst, e)
             return sid, None
 
@@ -64,6 +160,15 @@ async def gather_signals(md, now_ms: int) -> dict[str, list]:
     if get is not None and "copy" in out:
         try:
             for c in await copytrade.signals(get, risk.ALLOWED_INSTRUMENTS, now_ms):
+                if snapshot_store is not None:
+                    try:
+                        snapshot_store.record_research_snapshot(
+                            now_ms, "copy_leader_signal", c["inst"],
+                            f"{c.get('code', '')}:{c.get('sub_id', '')}:{c.get('opened', '')}",
+                            {**c, "observed_at": int(now_ms)},
+                        )
+                    except Exception:
+                        log.warning("copy-trader research snapshot write failed")
                 out["copy"].append(Signal("copy", c["inst"], c["side"], c["entry"], c["stop"], None,
                                           copytrade.tag(c["code"], c["sub_id"]), c["opened"]))
         except Exception as ex:
@@ -111,7 +216,7 @@ def paper_stop_check(pos: dict, hourly: list) -> tuple[float | None, str, int]:
 
 
 async def _equity(store, md, uid: int, alloc: float) -> tuple[float, float]:
-    realized = sum(p["pnl"] or 0.0 for p in store.closed_positions(uid))
+    realized = sum(p["pnl"] or 0.0 for p in store.closed_positions(uid, None))
     unreal = 0.0
     for p in store.open_positions(uid):
         try:
@@ -119,6 +224,133 @@ async def _equity(store, md, uid: int, alloc: float) -> tuple[float, float]:
         except Exception:
             pass
     return alloc + realized + unreal, realized
+
+
+
+async def sample_research_context(store, md, now_ms: int) -> dict:
+    """Persist timestamped, non-user market observations for genuine forward research.
+
+    The collector is throttled by tick() and runs away from the position-management path.
+    It never stores API credentials, user IDs, or private account information.
+    """
+    import asyncio
+
+    instruments = sorted({inst for strat in REGISTRY.values() for inst in strat.instruments})
+    semaphore = asyncio.Semaphore(4)
+    saved = {"market_context": 0, "grid_candidates": 0, "copy_leaders": 0}
+
+    async def one_market(inst: str) -> None:
+        async with semaphore:
+            try:
+                context = await md.derivatives_context(inst)
+                sample_ts = context.get("oi_sample_ts") or context.get("sampled_at") or now_ms
+                store.record_research_snapshot(
+                    now_ms, "market_context", inst, str(sample_ts), context,
+                )
+                saved["market_context"] += 1
+            except Exception as exc:
+                log.debug("forward market snapshot unavailable for %s: %s", inst, exc)
+
+    await asyncio.gather(*(one_market(inst) for inst in instruments))
+
+    # Persist Copy leader selection and its point-in-time open positions. A present-but-empty
+    # position list is distinct from a failed public API lookup and is recorded as such.
+    get = getattr(md, "get_ok", None)
+    if get is not None:
+        try:
+            copytrade.ensure_refresh(get)
+            leaders = copytrade.followed()
+            bucket = str(now_ms // _RESEARCH_SNAPSHOT_INTERVAL_MS)
+            if leaders:
+                store.record_research_snapshot(
+                    now_ms, "copy_leader_selection", "copy", bucket,
+                    {"leaders": leaders, "selection_observed_at": now_ms},
+                )
+                current = await copytrade.current_positions(get, [x["code"] for x in leaders])
+                for code, rows in current.items():
+                    meta = next((x for x in leaders if x["code"] == code), {})
+                    store.record_research_snapshot(
+                        now_ms, "copy_leader_positions", code, bucket,
+                        {"leader": meta, "positions": rows, "observed_at": now_ms,
+                         "lookup_status": "success"},
+                    )
+                    saved["copy_leaders"] += 1
+        except Exception as exc:
+            log.warning("forward Copy-trader snapshot failed: %s", exc)
+
+    # Grid is a path-dependent order ladder. Save the contemporaneous opportunity
+    # parameters as observations; this does not pretend OHLCV can reconstruct fills.
+    grid = REGISTRY.get("grid")
+    if grid is not None:
+        for inst in grid.instruments:
+            try:
+                candles = await md.candles(inst, "1D", HISTORY)
+                params = gridbot.grid_params(candles) if candles else None
+                price = await md.last_price(inst) if params else (candles[-1].c if candles else 0.0)
+                levels = gridbot.levels(price, params["w"]) if params and price > 0 else None
+                payload = {
+                    "allowed": bool(params), "params": params, "levels": levels,
+                    "last_daily_close": candles[-1].c if candles else None,
+                    "observed_price": price, "observed_at": now_ms,
+                    "note": "Opportunity snapshot only; native OKX grid fills require separate exchange execution history.",
+                }
+                store.record_research_snapshot(
+                    now_ms, "grid_candidate", inst,
+                    str(now_ms // _RESEARCH_SNAPSHOT_INTERVAL_MS), payload,
+                )
+                saved["grid_candidates"] += 1
+            except Exception as exc:
+                log.debug("forward Grid snapshot unavailable for %s: %s", inst, exc)
+
+    store.meta_set("research_snapshot_last_completed_ms", now_ms)
+    store.meta_set("research_snapshot_last_counts", json.dumps(saved, separators=(",", ":")))
+    return saved
+
+
+def schedule_research_context(store, md, now_ms: int) -> None:
+    """Start at most one 5-minute forward-snapshot job without blocking open-position management."""
+    global _RESEARCH_SNAPSHOT_TASK
+    import asyncio
+    if not hasattr(md, "derivatives_context"):
+        return
+    if _RESEARCH_SNAPSHOT_TASK is not None and not _RESEARCH_SNAPSHOT_TASK.done():
+        return
+    try:
+        last = int(store.meta_get("research_snapshot_last_started_ms", "0") or 0)
+    except (TypeError, ValueError):
+        last = 0
+    if now_ms - last < _RESEARCH_SNAPSHOT_INTERVAL_MS:
+        return
+    store.meta_set("research_snapshot_last_started_ms", now_ms)
+    _RESEARCH_SNAPSHOT_TASK = asyncio.create_task(sample_research_context(store, md, now_ms))
+
+
+def record_auto_decision(store, decision, sigs: dict, now_ms: int) -> None:
+    """Record one deduplicated Auto decision per five-minute bucket for forward replay."""
+    try:
+        store.record_research_snapshot(
+            now_ms, "auto_decision", "BTC-USDT-SWAP",
+            str(now_ms // _RESEARCH_SNAPSHOT_INTERVAL_MS),
+            {
+                "market_state": getattr(decision, "market_state", "unknown"),
+                "btc_bias": getattr(decision, "btc_bias", None),
+                "risk_scale": getattr(decision, "risk_scale", 0.0),
+                "indicator_confluence_score": getattr(decision, "confidence_pct", 0.0),
+                "strategies": list(getattr(decision, "strategies", [])),
+                "weights": dict(getattr(decision, "weights", {}) or {}),
+                "signal_counts": {key: len(value) for key, value in sigs.items()},
+                "signals": [
+                    {"strategy": sid, "inst": sig.inst, "side": sig.side,
+                     "entry": sig.entry, "stop": sig.stop, "bar_ts": sig.bar_ts}
+                    for sid, rows in sigs.items() for sig in rows
+                ],
+                "why_ar": str(getattr(decision, "why_ar", ""))[:1500],
+                "why_en": str(getattr(decision, "why_en", ""))[:1500],
+                "observed_at": now_ms,
+            },
+        )
+    except Exception:
+        log.exception("Auto decision research snapshot failed")
 
 
 # ---------------------------------------------------------------- per-user processing
@@ -129,6 +361,218 @@ async def _close(store, notify: Notify, L: str, pos: dict, exit_price: float, re
     store.log(pos["tg_id"], "closed", f"{pos['inst']} {pos['side']} pnl={pnl:.4f} {reason}")
     key = "closed_est" if estimated else "closed"
     await notify(pos["tg_id"], t(L, key, inst=pos["inst"], pnl=f"{pnl:+.2f}", reason=reason))
+
+
+def _is_auth_lost(exc: Exception) -> bool:
+    """Recognize only explicit loss of the user's stored OKX authorization."""
+    return isinstance(exc, okx_client.OkxError) and okx_client.is_auth_lost(exc)
+
+
+def _history_row_for_position(rows: list[dict], pos: dict) -> dict | None:
+    """Match an exchange closed-position row by instrument, side and exchange open timestamp."""
+    opened = int(pos.get("opened_ts") or 0)
+    side = str(pos.get("side") or "")
+    candidates = []
+    for row in rows:
+        if row.get("instId") != pos.get("inst"):
+            continue
+        expected_pos_id = str(pos.get("exchange_pos_id") or "")
+        history_pos_id = str(row.get("posId") or "")
+        # If the bot persisted an exchange position ID, require that exact ID.
+        # Falling back to timestamps when OKX omits/mismatches the ID can book another
+        # position's P&L after a rapid close/reopen on the same instrument.
+        if expected_pos_id and history_pos_id != expected_pos_id:
+            continue
+        direction = str(row.get("direction") or "").lower()
+        if direction in ("long", "short") and direction != side:
+            continue
+        try:
+            ctime = int(row.get("cTime") or row.get("openTime") or 0)
+            close_px = float(row.get("closeAvgPx") or 0)
+            if ctime <= 0 or close_px <= 0:
+                continue
+            # Timestamp fallback is allowed only for legacy rows with no stored exchange ID.
+            if not expected_pos_id and abs(ctime - opened) > 300_000:
+                continue
+            if "realizedPnl" in row and row.get("realizedPnl") not in (None, ""):
+                pnl = float(row["realizedPnl"])
+            elif any(row.get(k) not in (None, "") for k in ("pnl", "fee", "fundingFee", "liqPenalty")):
+                pnl = sum(float(row.get(k) or 0) for k in ("pnl", "fee", "fundingFee", "liqPenalty", "settledPnl"))
+            else:
+                continue
+            candidates.append((abs(ctime - opened), int(row.get("uTime") or 0), row, pnl))
+        except (TypeError, ValueError):
+            continue
+    if not candidates:
+        return None
+    # Require a unique matching record and nonempty OKX position ID.
+    position_ids = {str(item[2].get("posId") or "") for item in candidates}
+    if len(position_ids) != 1 or not next(iter(position_ids)) or len(candidates) != 1:
+        return None
+    best = candidates[0][2]
+    best["_bot_realized_pnl"] = candidates[0][3]
+    return best
+
+
+def _history_row_for_pending_order(rows: list[dict], pending: dict, details: dict) -> dict | None:
+    """Find one settled OKX position for a filled pending order; fail closed on ambiguity."""
+    inst = str(pending.get("inst") or "")
+    side = str(pending.get("side") or "").lower()
+    ord_id = str(details.get("ordId") or pending.get("ord_id") or "")
+    cl_ord_id = str(pending.get("cl_ord_id") or "")
+    created_ms = int(pending.get("created_ts_ms") or int(pending.get("created_ts") or 0) * 1000)
+    try:
+        expected_contracts = float(
+            details.get("accFillSz") or details.get("fillSz") or pending.get("desired_contracts") or 0
+        )
+        expected_entry = float(pending.get("entry") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not inst or side not in ("long", "short") or created_ms <= 0:
+        return None
+
+    exact, timed = [], []
+    for row in rows:
+        if row.get("instId") != inst or not str(row.get("posId") or ""):
+            continue
+        direction = str(row.get("direction") or row.get("posSide") or "").lower()
+        if direction != side:
+            continue
+        try:
+            opened_ms = int(row.get("cTime") or row.get("openTime") or 0)
+            entry_px = float(row.get("openAvgPx") or row.get("avgPx") or 0)
+            close_px = float(row.get("closeAvgPx") or 0)
+            if opened_ms <= 0 or entry_px <= 0 or close_px <= 0:
+                continue
+            if "realizedPnl" in row and row.get("realizedPnl") not in (None, ""):
+                realized = float(row["realizedPnl"])
+            elif any(row.get(k) not in (None, "") for k in ("pnl", "fee", "fundingFee", "liqPenalty")):
+                realized = sum(float(row.get(k) or 0) for k in ("pnl", "fee", "fundingFee", "liqPenalty", "settledPnl"))
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (entry_px, close_px, realized)):
+            continue
+        row_ord = str(row.get("openOrdId") or "")
+        row_cl = str(row.get("openClOrdId") or "")
+        if (ord_id and row_ord == ord_id) or (cl_ord_id and row_cl == cl_ord_id):
+            row["_bot_realized_pnl"] = realized
+            exact.append(row)
+            continue
+        # OKX position-history commonly exposes cTime/openAvgPx/posId but not the
+        # opening order ID. Use a narrow timestamp, price and quantity fingerprint.
+        # Account positions-history does not guarantee an opening order ID.
+        # The fallback fingerprint is therefore deliberately strict to avoid
+        # adopting a coincidental manual position on the same instrument.
+        if abs(opened_ms - created_ms) > 2 * 60_000:
+            continue
+        if expected_entry <= 0 or abs(entry_px / expected_entry - 1.0) > 0.01:
+            continue
+        row_contracts = 0.0
+        for key in ("openMaxPos", "closeTotalPos"):
+            try:
+                value = abs(float(row.get(key) or 0))
+                if value > 0:
+                    row_contracts = value
+                    break
+            except (TypeError, ValueError):
+                continue
+        if expected_contracts <= 0 or row_contracts <= 0:
+            continue
+        if abs(row_contracts - expected_contracts) > max(expected_contracts * 0.0025, 1e-8):
+            continue
+        row["_bot_realized_pnl"] = realized
+        timed.append(row)
+
+    candidates = exact if exact else timed
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def _exchange_matches_managed(row: dict, pos: dict) -> bool:
+    """Match a live exchange row to a bot position by instrument and direction."""
+    if row.get("instId") != pos.get("inst"):
+        return False
+    pos_side = str(row.get("posSide") or "").lower()
+    side = str(pos.get("side") or "").lower()
+    if pos_side in ("long", "short"):
+        return pos_side == side
+    if pos_side == "net":
+        try:
+            signed = float(row.get("pos") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        return signed > 0 if side == "long" else signed < 0
+    return False
+
+
+def _refresh_trade_halt(store, uid: int) -> None:
+    pending = [p for p in store.open_positions(uid) if p.get("reconcile_status") in ("pending", "closing")]
+    key = f"trade_halt:{uid}"
+    if pending:
+        store.meta_set(key, f"{pending[0]['inst']}:{pending[0]['reconcile_status']}")
+    else:
+        store.meta_set(key, "")
+
+
+async def _reconcile_live_position(store, notify: Notify, L: str, pos: dict, reason_hint: str = "closed on exchange") -> bool:
+    """Book live P&L only from OKX position history (including exchange fees/funding)."""
+    uid = int(pos["tg_id"])
+    try:
+        rows = await okx.position_history(uid, pos["inst"])
+        row = _history_row_for_position(rows, pos)
+    except Exception as exc:
+        log.warning("position history lookup failed %s: %s", pos["inst"], exc)
+        if _is_auth_lost(exc):
+            await _relink_notice(store, notify, store.user(uid))
+        row = None
+    if row is None:
+        store.set_position_reconcile(pos["id"], "pending", "OKX position is absent but settled history is not yet available")
+        store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:pending_reconciliation")
+        day = int(time.time() // 86400)
+        if not store.seen(uid, "reconcile_pending", pos["inst"], day):
+            store.mark_seen(uid, "reconcile_pending", pos["inst"], day)
+            await notify(uid, t(L, "reconcile_pending", inst=pos["inst"]))
+        return False
+    close_px = float(row.get("closeAvgPx") or 0)
+    realized = float(row["_bot_realized_pnl"])
+    typ = str(row.get("type") or "")
+    reason = "OKX liquidation/ADL" if typ in ("3", "4", "5") else reason_hint
+    await _close(store, notify, L, pos, close_px, reason, estimated=False, pnl=realized)
+    _refresh_trade_halt(store, uid)
+    return True
+
+
+async def _close_live_managed(store, notify: Notify, L: str, pos: dict, reason: str) -> bool:
+    """Close exactly the managed exchange position, then settle it from OKX history."""
+    uid = int(pos["tg_id"])
+    try:
+        await okx.close_position(uid, pos["inst"], await okx.pos_mode(uid), pos["side"],
+                                 expected_contracts=pos.get("contracts"),
+                                 expected_position_id=pos.get("exchange_pos_id"))
+    except Exception as exc:
+        store.set_position_reconcile(pos["id"], "pending", f"close request needs review: {exc}")
+        store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:close_not_confirmed")
+        log.warning("managed close failed %s: %s", pos["inst"], exc)
+        if _is_auth_lost(exc):
+            await _relink_notice(store, notify, store.user(uid))
+        return False
+
+    try:
+        remaining = await okx.open_positions(uid)
+        if any(_exchange_matches_managed(p, pos) for p in remaining):
+            store.set_position_reconcile(pos["id"], "closing", "close sent; exchange still reports exposure")
+            store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:close_pending")
+            return False
+    except Exception as exc:
+        store.set_position_reconcile(pos["id"], "closing", f"close sent; read-back failed: {exc}")
+        store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:close_pending")
+        if _is_auth_lost(exc):
+            await _relink_notice(store, notify, store.user(uid))
+        return False
+    return await _reconcile_live_position(store, notify, L, pos, reason)
 
 
 async def manage_grid(store, md, notify: Notify, u: dict, pos: dict, live: bool, price: float) -> None:
@@ -151,12 +595,12 @@ async def manage_grid(store, md, notify: Notify, u: dict, pos: dict, live: bool,
         return
     det = await okx.grid_details(uid, g["algo"])
     if det["state"] in ("stopped", "no_close_position"):
-        await _close(store, notify, L, pos, price, "grid stopped (exchange)", estimated=True, pnl=det["pnl"])
+        await _close(store, notify, L, pos, price, "grid stopped (exchange)", estimated=False, pnl=det["pnl"])
         return
     if age_ms > gridbot.MAX_DAYS * 86_400_000 and det["state"] not in ("stopping",):
         await okx.grid_stop(uid, pos["inst"], g["algo"])
         det = await okx.grid_details(uid, g["algo"])
-        await _close(store, notify, L, pos, price, "grid time stop", estimated=True, pnl=det["pnl"])
+        await _close(store, notify, L, pos, price, "grid time stop", estimated=False, pnl=det["pnl"])
 
 
 async def _grid_stop_pnl(md, uid: int, pos: dict, live: bool, price: float) -> float:
@@ -174,25 +618,54 @@ async def _grid_stop_pnl(md, uid: int, pos: dict, live: bool, price: float) -> f
                 frac, _ = gridbot.simulate_short(bars, pos["entry"], g["lo"], g["hi"], g["n"])
                 return frac * pos["notional"]
     except Exception as e:
-        log.warning("grid pnl lookup failed, using an estimate: %s", e)
+        log.warning("grid pnl lookup failed; refusing to book an estimated live result: %s", e)
+        if live:
+            raise
+    if live:
+        raise RuntimeError("live grid P&L is not reconciled; refusing to estimate")
     return pnl_of(pos, price)
 
 
-async def _open_grid(store, md, notify: Notify, u: dict, strat, sig, live: bool, open_pos: list[dict], alloc: float, price: float) -> bool:
-    """Place a short contract grid. Sized so that hitting its stop loses at most MAX_GRID_LOSS_PCT of the user's whole amount."""
+async def _open_grid(store, md, notify: Notify, u: dict, strat, sig, live: bool, open_pos: list[dict], alloc: float, price: float, risk_scale: float = 1.0) -> bool:
+    """Place a short grid only within both its sleeve budget and the remaining portfolio risk budget."""
     uid, L = u["tg_id"], u["lang"]
     w = float(sig.reason.split(":")[1]); n = int(sig.reason.split(":")[2])
     lo, hi, stop_px = gridbot.levels(price, w)
     dist = (stop_px - price) / price
+    portfolio_budget = risk.remaining_portfolio_risk(float(u["amount"]), open_pos)
+    trade_budget = min(alloc * strat.risk_per_trade * max(0.0, min(1.0, risk_scale * getattr(sig, "risk_scale", 1.0))),
+                       portfolio_budget)
+    if dist <= 0 or trade_budget <= 0:
+        store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
+        store.log(uid, "risk_budget", f"{sig.inst}: grid budget exhausted")
+        return False
+    # Grid fills are path-dependent; reserve a larger cost allowance than a single market round trip.
+    grid_cost_reserve = max(0.0032, gridbot.FEE * 4)
     notional = min(alloc * gridbot.LEV - sum(p["notional"] for p in open_pos if p["strategy"] == "grid"),
-                   risk.MAX_GRID_LOSS_PCT * float(u["amount"]) / dist)
+                   trade_budget / (dist + grid_cost_reserve))
+    if notional <= 0:
+        return False
     margin = notional / gridbot.LEV
     need = gridbot.MIN_MARGIN_USDT
     asker = getattr(md, "grid_min_investment", None)          # OKX's real minimum depends on the instrument, the range and the cell count
-    if asker is not None:
-        got = await asker(sig.inst, lo, hi, n, gridbot.LEV)
-        if got:
-            need = got * 1.1                                  # 10% headroom: the price moves between the quote and the order
+    got = await asker(sig.inst, lo, hi, n, gridbot.LEV) if asker is not None else None
+    if got:
+        need = got * 1.1
+        try:
+            store.record_research_snapshot(
+                int(time.time() * 1000), "native_grid_quote", sig.inst,
+                f"{int(sig.bar_ts)}:{lo:.8g}:{hi:.8g}:{n}",
+                {"bar_ts": int(sig.bar_ts), "lo": lo, "hi": hi, "grid_count": n,
+                 "stop": stop_px, "leverage": gridbot.LEV, "minimum_investment_usdt": float(got),
+                 "buffered_minimum_usdt": float(need), "live": bool(live)},
+            )
+        except Exception:
+            log.warning("native-grid research snapshot write failed for %s", sig.inst)                                      # 10% headroom: the price moves between the quote and the order
+    elif live:
+        store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
+        store.log(uid, "grid_minimum_unavailable", sig.inst)
+        await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_grid_min_unavailable")))
+        return False                                          # never size a real OKX grid from a guessed minimum
     if margin < need:
         store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
         await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_grid_too_small", min=f"{need:.1f}")))
@@ -228,24 +701,53 @@ async def _open_grid(store, md, notify: Notify, u: dict, strat, sig, live: bool,
     return True
 
 
-async def manage_positions(store, md, notify: Notify, u: dict, live: bool) -> None:
+async def manage_positions(store, md, notify: Notify, u: dict, live: bool = False) -> None:
+    """Manage each position according to its persisted execution mode, not the user's current menu selection."""
     uid, L = u["tg_id"], u["lang"]
-    exchange = None
-    if live:
-        exchange = {p["instId"] for p in await okx.open_positions(uid)}
-    for pos in store.open_positions(uid):
+    managed = store.open_positions(uid)
+    has_live = any(p.get("mode") == "live" for p in managed)
+    exchange = await okx.open_positions(uid) if has_live else []
+    for pos in managed:
+        pos_live = pos.get("mode") == "live"
         strat = REGISTRY.get(pos["strategy"])
         try:
             price = await md.last_price(pos["inst"])
             if pos["strategy"] == "grid":                 # an OKX grid bot is not a plain position: it has its own lifecycle
-                await manage_grid(store, md, notify, u, pos, live, price)
+                await manage_grid(store, md, notify, u, pos, pos_live, price)
                 continue
-            if live:
-                if pos["inst"] not in exchange:       # closed by the exchange-side stop / take profit
-                    hourly = await md.candles(pos["inst"], "1H", 100)
-                    exit_price, reason, _ = paper_stop_check(pos, hourly)
-                    await _close(store, notify, L, pos, exit_price or price, (reason or "closed on exchange"), estimated=True)
+            if pos_live:
+                matches = [p for p in exchange if _exchange_matches_managed(p, pos)]
+                if len(matches) > 1:
+                    store.set_position_reconcile(pos["id"], "pending", "multiple exchange positions match this bot position")
+                    store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:ambiguous_exchange_positions")
                     continue
+                exchange_pos = matches[0] if matches else None
+                if exchange_pos is None:       # stopped/closed by OKX; use its settled P&L, never a candle estimate
+                    await _reconcile_live_position(store, notify, L, pos, "closed by exchange protection")
+                    continue
+                exchange_pos_id = str(exchange_pos.get("posId") or "")
+                if exchange_pos_id:
+                    if pos.get("exchange_pos_id") and str(pos["exchange_pos_id"]) != exchange_pos_id:
+                        store.set_position_reconcile(pos["id"], "pending", "OKX position identity changed; manual close/reopen suspected")
+                        store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:position_identity_mismatch")
+                        continue
+                    if not pos.get("exchange_pos_id"):
+                        store.set_position_exchange_id(pos["id"], exchange_pos_id)
+                        pos["exchange_pos_id"] = exchange_pos_id
+                if pos.get("contracts") is not None:
+                    actual = abs(float(exchange_pos.get("pos") or 0.0))
+                    expected = abs(float(pos["contracts"]))
+                    if abs(actual - expected) > max(expected * 0.005, 1e-8):
+                        store.set_position_reconcile(pos["id"], "pending", "exchange size differs from the bot ledger; manual adjustment suspected")
+                        store.meta_set(f"trade_halt:{uid}", f"{pos['inst']}:position_size_mismatch")
+                        day = int(time.time() // 86400)
+                        if not store.seen(uid, "position_size_mismatch", pos["inst"], day):
+                            store.mark_seen(uid, "position_size_mismatch", pos["inst"], day)
+                            await notify(uid, t(L, "position_size_mismatch", inst=pos["inst"]))
+                        continue
+                if pos.get("reconcile_status") != "ok":
+                    store.set_position_reconcile(pos["id"], "ok")
+                    _refresh_trade_halt(store, uid)
             else:
                 hourly = await md.candles(pos["inst"], "1H", 100)
                 exit_price, reason, nxt = paper_stop_check(pos, hourly)
@@ -258,31 +760,208 @@ async def manage_positions(store, md, notify: Notify, u: dict, live: bool) -> No
             if tagged and getattr(md, "get_ok", None) is not None and int(time.time() * 1000) - pos["opened_ts"] > 120_000:
                 still = await copytrade.lead_open_ids(md.get_ok, tagged[0])
                 if still is not None and tagged[1] not in still:      # the lead closed it: we follow (never on a failed lookup)
-                    if live:
-                        await okx.close_position(uid, pos["inst"], await okx.pos_mode(uid), pos["side"])
-                    await _close(store, notify, L, pos, price, "lead trader closed")
+                    if pos_live:
+                        await _close_live_managed(store, notify, L, pos, "lead trader closed")
+                    else:
+                        await _close(store, notify, L, pos, price, "lead trader closed")
                     continue
             if strat and strat.max_hold_ms and int(time.time() * 1000) - pos["opened_ts"] > strat.max_hold_ms:   # time stop
-                if live:
-                    await okx.close_position(uid, pos["inst"], await okx.pos_mode(uid), pos["side"])
-                await _close(store, notify, L, pos, price, "time stop")
+                if pos_live:
+                    await _close_live_managed(store, notify, L, pos, "time stop")
+                else:
+                    await _close(store, notify, L, pos, price, "time stop")
                 continue
             if strat:                                  # strategy-specific exit (channel / EMA / trailing stop) on a bar that closed after entry
                 cs = await md.candles(pos["inst"], strat.bar, HISTORY)
                 if cs and cs[-1].ts + BAR_MS[strat.bar] > pos["opened_ts"] + min(HOUR_MS, BAR_MS[strat.bar] // 4):
                     do_exit, why = strat.exit_for(pos["side"], pos["opened_ts"], pos["entry"], cs)
                     if do_exit:
-                        if live:
-                            mode = await okx.pos_mode(uid)
-                            await okx.close_position(uid, pos["inst"], mode, pos["side"])
-                        await _close(store, notify, L, pos, price, why)
+                        if pos_live:
+                            await _close_live_managed(store, notify, L, pos, why)
+                        else:
+                            await _close(store, notify, L, pos, price, why)
         except Exception as e:
             log.warning("manage %s failed: %s", pos["inst"], e)
             store.log(uid, "manage_error", f"{pos['inst']}: {e}")
+            if _is_auth_lost(e):
+                await _relink_notice(store, notify, u)
 
 
-async def _open(store, md, notify: Notify, u: dict, strat, sig, live: bool, open_pos: list[dict], sleeve_share: float | None = None) -> bool:
-    """`sleeve_share` (auto mode): the fraction of the user's amount this strategy may use; risk and exposure are sized on it."""
+def _save_pending_entry(store, uid: int, order_data: dict, reason: str) -> None:
+    store.meta_set(f"pending_order:{uid}", json.dumps(order_data, separators=(",", ":")))
+    store.meta_set(f"trade_halt:{uid}", f"{order_data.get('inst')}:pending_order_reconciliation")
+    store.log(uid, "order_outcome_unknown", f"{order_data.get('inst')}: {reason}")
+
+
+async def _recover_pending_entry(store, notify: Notify, u: dict, details: dict | None = None) -> bool:
+    """Resolve a previously uncertain live order without ever resubmitting it."""
+    uid, L = int(u["tg_id"]), u["lang"]
+    raw = store.meta_get(f"pending_order:{uid}")
+    if not raw:
+        return False
+    try:
+        pending = json.loads(raw)
+        if details is None:
+            details = await okx.order_details(uid, pending["inst"], cl_ord_id=pending["cl_ord_id"])
+        if not isinstance(details, dict):
+            return False
+    except Exception as exc:
+        if _is_auth_lost(exc):
+            raise
+        log.warning("pending order read-back failed for %s: %s", uid, exc)
+        return False
+
+    state = str(details.get("state") or "").lower()
+    rejected = {"canceled", "cancelled", "rejected", "mmp_canceled", "order_failed"}
+    # OKX may cancel an order after a partial fill. Such an order is not a
+    # rejection: its executed contracts still represent real exchange exposure.
+    try:
+        filled_contracts = float(details.get("accFillSz") or 0.0)
+    except (TypeError, ValueError):
+        filled_contracts = 0.0
+    if state in rejected and filled_contracts <= 0:
+        store.meta_delete(f"pending_order:{uid}")
+        _refresh_trade_halt(store, uid)
+        store.log(uid, "order_reconciled_rejected", f"{pending.get('inst')}: {state}")
+        await notify(uid, t(L, "order_error", inst=pending.get("inst", "?")))
+        return True
+    # Active orders may continue filling after the first observation. Cancel the
+    # remaining quantity, then read the exchange again before deciding whether the
+    # cumulative fill can be safely entered in the local ledger.
+    active_states = {"live", "partially_filled", "partially-filled"}
+    if state in active_states:
+        order_id = str(details.get("ordId") or pending.get("ord_id") or "")
+        lookup = {"ord_id": order_id} if order_id else {"cl_ord_id": pending["cl_ord_id"]}
+        try:
+            await okx.cancel_order(uid, pending["inst"], **lookup)
+        except Exception as cancel_exc:
+            log.warning("pending order cancel request failed for %s: %s", uid, cancel_exc)
+        try:
+            details = await okx.order_details(uid, pending["inst"], **lookup)
+        except Exception as read_exc:
+            if _is_auth_lost(read_exc):
+                raise
+            log.warning("pending order post-cancel read-back failed for %s: %s", uid, read_exc)
+            return False
+        if not isinstance(details, dict):
+            return False
+        state = str(details.get("state") or "").lower()
+        try:
+            filled_contracts = float(details.get("accFillSz") or 0.0)
+        except (TypeError, ValueError):
+            filled_contracts = 0.0
+        if state in active_states:
+            return False
+    if state not in ({"filled"} | rejected) or filled_contracts <= 0:
+        return False
+
+    order_id = str(details.get("ordId") or pending.get("ord_id") or "")
+    if order_id:
+        existing = store.position_by_order_id(uid, order_id)
+        if existing:
+            # Crash may have happened after local insert but before clearing the pending marker.
+            store.meta_delete(f"pending_order:{uid}")
+            _refresh_trade_halt(store, uid)
+            store.log(uid, "order_reconciled_existing", f"{pending.get('inst')}: order {order_id} already persisted as position {existing['id']}")
+            return True
+
+    try:
+        rows = await okx.open_positions(uid)
+        matches = [p for p in rows if _exchange_matches_managed(
+            p, {"inst": pending["inst"], "side": pending["side"]})]
+    except Exception as exc:
+        if _is_auth_lost(exc):
+            raise
+        log.warning("pending order position read-back failed for %s: %s", uid, exc)
+        return False
+    if len(matches) == 0:
+        # A filled order may already have hit its exchange-side protection before
+        # this process ever observes it in /positions. Adopt only a unique settled row.
+        try:
+            history = await okx.position_history(uid, pending["inst"])
+            settled = _history_row_for_pending_order(history, pending, details)
+        except Exception as exc:
+            log.warning("closed-before-adoption history lookup failed for %s: %s", pending.get("inst"), exc)
+            settled = None
+        if settled is None:
+            store.meta_set(f"trade_halt:{uid}", f"{pending.get('inst')}:pending_closed_order_reconciliation")
+            store.log(uid, "pending_order_waiting_settlement", f"{pending.get('inst')}: no unique settled OKX record yet")
+            return False
+        try:
+            contracts = float(
+                details.get("accFillSz") or details.get("fillSz")
+                or settled.get("openMaxPos") or settled.get("closeTotalPos") or 0
+            )
+            entry = float(settled.get("openAvgPx") or pending.get("entry") or 0)
+            close_px = float(settled.get("closeAvgPx") or 0)
+            exit_ts = int(settled.get("uTime") or 0) or None
+            opened_ts = int(settled.get("cTime") or pending.get("created_ts_ms") or 0) or None
+            realized = float(settled["_bot_realized_pnl"])
+            ct_val = float(pending["ct_val"])
+            if not all(math.isfinite(v) and v > 0 for v in (contracts, entry, close_px, ct_val)):
+                raise ValueError("settled row has invalid fill dimensions")
+            if not math.isfinite(realized):
+                raise ValueError("settled row has invalid realized P&L")
+            position_id = store.add_position(
+                uid, strategy=pending["strategy"], inst=pending["inst"], side=pending["side"],
+                mode="live", notional=contracts * ct_val * entry, contracts=contracts,
+                entry=entry, stop=float(pending["stop"]), tp=pending.get("tp"),
+                reason=pending["reason"], entry_order_id=order_id or None,
+                exchange_pos_id=str(settled.get("posId") or "") or None,
+                opened_ts_ms=opened_ts,
+            )
+            store.close_position(
+                position_id, close_px, realized, "closed before local adoption (OKX settled)",
+                exit_ts_ms=exit_ts,
+            )
+        except Exception as exc:
+            log.warning("closed-before-adoption record validation failed for %s: %s", pending.get("inst"), exc)
+            store.meta_set(f"trade_halt:{uid}", f"{pending.get('inst')}:pending_closed_order_reconciliation")
+            return False
+        store.meta_delete(f"pending_order:{uid}")
+        _refresh_trade_halt(store, uid)
+        store.log(uid, "order_recovered_closed", f"{pending['inst']}: settled P&L={realized:.8f} position={position_id}")
+        await notify(uid, t(L, "order_recovered", inst=pending["inst"], entry=f"{entry:g}", contracts=f"{contracts:g}"))
+        return True
+    if len(matches) != 1:
+        store.meta_set(f"trade_halt:{uid}", f"{pending.get('inst')}:ambiguous_pending_position_match")
+        store.log(uid, "pending_order_ambiguous", f"{pending.get('inst')}: {len(matches)} exchange positions match")
+        return False
+
+    exchange_pos = matches[0]
+    entry = float(exchange_pos.get("avgPx") or pending["entry"])
+    contracts = abs(float(exchange_pos.get("pos") or 0.0))
+    if contracts <= 0:
+        return False
+    desired = float(pending.get("desired_contracts") or filled_contracts)
+    tolerance = max(filled_contracts * 0.005, 1e-8)
+    if filled_contracts > desired * 1.005 or abs(contracts - filled_contracts) > tolerance:
+        store.meta_set(f"trade_halt:{uid}", f"{pending['inst']}:pending_position_size_mismatch")
+        store.log(
+            uid, "pending_order_size_mismatch",
+            f"{pending['inst']}: order filled {filled_contracts:g}, "
+            f"exchange position {contracts:g}, desired <= {desired:g}",
+        )
+        await notify(uid, t(L, "position_size_mismatch", inst=pending["inst"]))
+        return False
+    ct_val = float(pending["ct_val"])
+    notional = contracts * ct_val * entry
+    pos_id = store.add_position(
+        uid, strategy=pending["strategy"], inst=pending["inst"], side=pending["side"],
+        mode="live", notional=notional, contracts=contracts, entry=entry,
+        stop=float(pending["stop"]), tp=pending.get("tp"), reason=pending["reason"],
+        entry_order_id=str(details.get("ordId") or pending.get("ord_id") or "") or None,
+        exchange_pos_id=str(exchange_pos.get("posId") or "") or None,
+    )
+    store.meta_delete(f"pending_order:{uid}")
+    _refresh_trade_halt(store, uid)
+    store.log(uid, "order_recovered", f"#{pos_id} {pending['inst']} {pending['side']} contracts={contracts:g}")
+    await notify(uid, t(L, "order_recovered", inst=pending["inst"], entry=f"{entry:g}", contracts=f"{contracts:g}"))
+    return True
+
+
+async def _open(store, md, notify: Notify, u: dict, strat, sig, live: bool, open_pos: list[dict], sleeve_share: float | None = None, risk_scale: float = 1.0) -> bool:
+    """Size against the strategy sleeve, whole-portfolio stop risk and gross exposure budgets."""
     uid, L = u["tg_id"], u["lang"]
     alloc = float(u["amount"]) * (sleeve_share if sleeve_share is not None else 1.0)
     price = await md.last_price(sig.inst)
@@ -300,17 +979,40 @@ async def _open(store, md, notify: Notify, u: dict, strat, sig, live: bool, open
             store.mark_seen(uid, "prot:" + prot, sig.inst, day)
             await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, prot)))
         return False
+    signal_scale = max(0.0, min(1.0, risk_scale * getattr(sig, "risk_scale", 1.0)))
+    portfolio_budget = risk.remaining_portfolio_risk(float(u["amount"]), open_pos)
+    trade_budget = min(alloc * strat.risk_per_trade * signal_scale, portfolio_budget)
+    if trade_budget <= 0:
+        store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
+        store.log(uid, "risk_budget", f"{sig.inst}: portfolio risk budget exhausted")
+        await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_portfolio_risk")))
+        return False
     if strat.id == "grid":
-        return await _open_grid(store, md, notify, u, strat, sig, live, open_pos, alloc, price)
+        return await _open_grid(store, md, notify, u, strat, sig, live, open_pos, alloc, price, risk_scale)
     info = await md.instrument(sig.inst)
-    min_notional = info["minSz"] * info["ctVal"] * price
+    min_contracts = okx_client.minimum_contracts(info["minSz"], info["lotSz"]) if live else 0.0
+    min_notional = min_contracts * info["ctVal"] * price if live else 0.0
     lev = max(1, int(math.floor(min(strat.max_leverage, risk.MAX_LEVERAGE))))
     open_notional = sum(p["notional"] for p in open_pos if sleeve_share is None or p["strategy"] == sig.strategy)
-    notional, why = risk.size_trade(alloc, price, sig.stop, strat.risk_per_trade, lev, min_notional, open_notional)
+    total_exposure_left = max(0.0, float(u["amount"]) * risk.MAX_GROSS_EXPOSURE_MULTIPLE - risk.gross_exposure_used(open_pos))
+    notional, why = risk.size_trade(alloc, price, sig.stop, trade_budget / alloc, lev, min_notional,
+                                    open_notional, max_total_notional=total_exposure_left)
     if notional <= 0:
         store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
         store.log(uid, "skip_size", f"{sig.inst}: {why}")
-        await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_" + why)))
+        if live and why == "min_contract_too_risky":
+            stop_risk = risk.trade_risk_amount(min_notional, price, sig.stop, COST)
+            stop_pct = abs(price - sig.stop) / price * 100.0
+            reason_text = t(
+                L, "why_min_contract_too_risky",
+                min_notional=f"{min_notional:.2f}",
+                stop_risk=f"{stop_risk:.2f}",
+                risk_budget=f"{trade_budget:.2f}",
+                stop_pct=f"{stop_pct:.2f}",
+            )
+        else:
+            reason_text = t(L, "why_" + why)
+        await notify(uid, t(L, "skip_size", inst=sig.inst, why=reason_text))
         return False
     ok, gate = risk.order_allowed(sig.inst, lev, len(open_pos), has_stop_loss=True)
     if not ok:
@@ -318,36 +1020,177 @@ async def _open(store, md, notify: Notify, u: dict, strat, sig, live: bool, open
         return False
     contracts = None
     entry = price
+    entry_order_id = None
+    exchange_pos_id = None
     if live:
         contracts = okx.contracts_for(notional, price, info["ctVal"], info["lotSz"], info["minSz"])
         if contracts <= 0:
             store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
             await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_min_contract_too_big")))
             return False
-        try:
-            if any(p.get("instId") == sig.inst for p in await okx.open_positions(uid)):   # never touch the user's own position
-                store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
-                await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_existing")))
-                return False
-            if notional / lev > 0.95 * (await okx.usdt_balance(uid))["available"]:
-                store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
-                await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_balance")))
-                return False
-            mode = await okx.pos_mode(uid)
-            await okx.set_leverage(uid, sig.inst, lev, mode)
-            await okx.place_market(uid, sig.inst, sig.side, contracts, sig.stop, sig.tp, info["tickSz"], mode)
-            for p in await okx.open_positions(uid):      # real entry price from the exchange
-                if p.get("instId") == sig.inst and p.get("avgPx"):
-                    entry = float(p["avgPx"])
-        except okx.OkxError as e:
+        if any(p.get("instId") == sig.inst for p in await okx.open_positions(uid)):
             store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
-            store.log(uid, "order_error", f"{sig.inst}: {e}")
-            await notify(uid, t(L, "order_error", inst=sig.inst))
+            await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_existing")))
             return False
+        if notional / lev > 0.95 * (await okx.usdt_balance(uid))["available"]:
+            store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
+            await notify(uid, t(L, "skip_size", inst=sig.inst, why=t(L, "why_balance")))
+            return False
+        mode = await okx.pos_mode(uid)
+        await okx.set_leverage(uid, sig.inst, lev, mode)
+        # A stable client order ID makes an uncertain network response queryable and prevents duplicate submits.
+        client_order_id = hashlib.sha256(
+            f"{uid}:{sig.strategy}:{sig.inst}:{sig.bar_ts}".encode("utf-8")
+        ).hexdigest()[:32]
+        store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
+        pending_data = {
+            "cl_ord_id": client_order_id, "strategy": sig.strategy, "inst": sig.inst,
+            "side": sig.side, "entry": price, "stop": sig.stop, "tp": sig.tp,
+            "reason": sig.reason, "ct_val": info["ctVal"], "desired_contracts": contracts, "ord_id": None,
+            "created_ts": int(time.time()),
+            "created_ts_ms": int(time.time() * 1000),
+        }
+        # Persist the deterministic order identity BEFORE the network request. A process
+        # crash after OKX accepts the order can therefore be recovered on the next tick.
+        store.meta_set(f"pending_order:{uid}", json.dumps(pending_data, separators=(",", ":")))
+        store.meta_set(f"trade_halt:{uid}", f"{sig.inst}:order_submission_in_progress")
+        store.log(uid, "order_submitting", f"{sig.inst} clOrdId={client_order_id}")
+        order_snapshot: dict | None = None
+        try:
+            result = await okx.place_market(uid, sig.inst, sig.side, contracts, sig.stop, sig.tp,
+                                            info["tickSz"], mode, cl_ord_id=client_order_id)
+        except Exception as exc:
+            # The request may have reached OKX even when the client saw a timeout.
+            # Read the deterministic client ID; never submit the order a second time.
+            try:
+                order_snapshot = await okx.order_details(uid, sig.inst, cl_ord_id=client_order_id)
+                result = order_snapshot
+            except Exception as lookup_exc:
+                if _is_auth_lost(lookup_exc):
+                    raise
+                pending_data["request_error"] = str(exc)[:180]
+                pending_data["lookup_error"] = str(lookup_exc)[:180]
+                _save_pending_entry(store, uid, pending_data, "submit response and order lookup both failed")
+                await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+                return False
+
+        row = result[0] if isinstance(result, list) and result else (result if isinstance(result, dict) else {})
+        entry_order_id = str(row.get("ordId") or "") or None
+        pending_data["ord_id"] = entry_order_id
+        order_lookup = {"ord_id": entry_order_id} if entry_order_id else {"cl_ord_id": client_order_id}
+
+        # A successful submit response is not proof that a market order is terminal.
+        # Always verify the exchange's authoritative order state before creating a ledger row.
+        if order_snapshot is None:
+            try:
+                order_snapshot = await okx.order_details(uid, sig.inst, **order_lookup)
+            except Exception as exc:
+                if _is_auth_lost(exc):
+                    raise
+                pending_data["readback_error"] = str(exc)[:180]
+                _save_pending_entry(store, uid, pending_data, "order accepted but terminal state could not be confirmed")
+                await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+                return False
+        if not isinstance(order_snapshot, dict):
+            _save_pending_entry(store, uid, pending_data, "order read-back returned an unexpected payload")
+            await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+            return False
+
+        entry_order_id = str(order_snapshot.get("ordId") or entry_order_id or "") or None
+        pending_data["ord_id"] = entry_order_id
+        state = str(order_snapshot.get("state") or "").lower()
+        try:
+            filled_contracts = float(order_snapshot.get("accFillSz") or 0.0)
+        except (TypeError, ValueError):
+            filled_contracts = 0.0
+
+        active_states = {"live", "partially_filled", "partially-filled"}
+        if state in active_states:
+            # Stop the unfilled remainder from growing into exposure the bot has not
+            # reconciled. A failed cancel is followed by a fresh read: it may have filled
+            # concurrently, otherwise the durable pending marker keeps trading halted.
+            try:
+                await okx.cancel_order(uid, sig.inst, **order_lookup)
+            except Exception as cancel_exc:
+                if _is_auth_lost(cancel_exc):
+                    raise
+                log.warning("could not cancel active market order %s: %s", sig.inst, cancel_exc)
+            try:
+                order_snapshot = await okx.order_details(uid, sig.inst, **order_lookup)
+            except Exception as exc:
+                if _is_auth_lost(exc):
+                    raise
+                pending_data["cancel_readback_error"] = str(exc)[:180]
+                _save_pending_entry(store, uid, pending_data, "active order cancellation could not be confirmed")
+                await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+                return False
+            if not isinstance(order_snapshot, dict):
+                _save_pending_entry(store, uid, pending_data, "post-cancel order read-back returned an unexpected payload")
+                await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+                return False
+            entry_order_id = str(order_snapshot.get("ordId") or entry_order_id or "") or None
+            pending_data["ord_id"] = entry_order_id
+            state = str(order_snapshot.get("state") or "").lower()
+            try:
+                filled_contracts = float(order_snapshot.get("accFillSz") or 0.0)
+            except (TypeError, ValueError):
+                filled_contracts = 0.0
+            if state in active_states:
+                _save_pending_entry(store, uid, pending_data, f"order remains active after cancel request ({state})")
+                await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+                return False
+
+        rejected_states = {"canceled", "cancelled", "rejected", "mmp_canceled", "order_failed"}
+        if state in rejected_states:
+            if filled_contracts <= 0:
+                store.meta_delete(f"pending_order:{uid}")
+                _refresh_trade_halt(store, uid)
+                store.log(uid, "order_reconciled_rejected", f"{sig.inst}: {state}")
+                await notify(uid, t(L, "order_error", inst=sig.inst))
+                return False
+            # A terminal cancellation can still contain real partial exposure.
+            # Recover only the exact cumulative fill matched by the exchange position.
+            _save_pending_entry(store, uid, pending_data, f"order terminal with partial fill ({state})")
+            recovered = await _recover_pending_entry(store, notify, u, details=order_snapshot)
+            if not recovered and "pending_position_size_mismatch" not in str(store.meta_get(f"trade_halt:{uid}") or ""):
+                await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+            return recovered
+
+        if state != "filled" or filled_contracts <= 0:
+            _save_pending_entry(store, uid, pending_data, f"order terminal state/fill not confirmed ({state or 'unknown'})")
+            await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+            return False
+        if filled_contracts > contracts * 1.005:
+            _save_pending_entry(store, uid, pending_data, "OKX cumulative fill exceeds the submitted contract quantity")
+            await notify(uid, t(L, "position_size_mismatch", inst=sig.inst))
+            return False
+
+        exchange_rows = await okx.open_positions(uid)
+        matches = [p for p in exchange_rows if _exchange_matches_managed(
+            p, {"inst": sig.inst, "side": sig.side})]
+        if len(matches) != 1:
+            _save_pending_entry(store, uid, pending_data, "filled order but exchange position read-back is missing or ambiguous")
+            await notify(uid, t(L, "order_uncertain", inst=sig.inst))
+            return False
+        exchange_pos = matches[0]
+        entry = float(exchange_pos.get("avgPx") or price)
+        exchange_pos_id = str(exchange_pos.get("posId") or "") or None
+        actual_contracts = abs(float(exchange_pos.get("pos") or 0.0))
+        fill_tolerance = max(filled_contracts * 0.005, 1e-8)
+        if actual_contracts <= 0 or abs(actual_contracts - filled_contracts) > fill_tolerance:
+            _save_pending_entry(store, uid, pending_data, "exchange position size does not match the terminal order fill")
+            await notify(uid, t(L, "position_size_mismatch", inst=sig.inst))
+            return False
+        contracts = actual_contracts
         notional = contracts * info["ctVal"] * entry
+    else:
+        store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
     pos_id = store.add_position(uid, strategy=sig.strategy, inst=sig.inst, side=sig.side, mode="live" if live else "paper",
-                                notional=notional, contracts=contracts, entry=entry, stop=sig.stop, tp=sig.tp, reason=sig.reason)
-    store.mark_seen(uid, sig.strategy, sig.inst, sig.bar_ts)
+                                notional=notional, contracts=contracts, entry=entry, stop=sig.stop, tp=sig.tp,
+                                reason=sig.reason, entry_order_id=entry_order_id, exchange_pos_id=exchange_pos_id)
+    if live:
+        store.meta_delete(f"pending_order:{uid}")
+        _refresh_trade_halt(store, uid)
     store.log(uid, "opened", f"#{pos_id} {sig.inst} {sig.side} notional={notional:.2f}")
     await notify(uid, t(L, "opened", mode=t(L, "mode_live" if live else "mode_paper"), side=t(L, "side_" + sig.side), inst=sig.inst,
                         notional=f"{notional:.2f}", entry=f"{entry:g}", stop=f"{sig.stop:g}", reason=sig.reason))
@@ -355,7 +1198,11 @@ async def _open(store, md, notify: Notify, u: dict, strat, sig, live: bool, open
 
 
 async def process_user(store, md, notify: Notify, u: dict, sigs: dict, decision, now_ms: int) -> None:
-    uid, L, alloc = u["tg_id"], u["lang"], float(u["amount"])
+    # The active-user list is a tick snapshot. Refresh it here so an amount/mode/pause
+    # change made while the market scan was running is respected before sizing new orders.
+    uid = int(u["tg_id"])
+    u = store.user(uid)
+    L, alloc = u["lang"], float(u["amount"] or 0.0)
     live = u["mode"] == "live"
     if live and not (config.live_allowed(uid) and u["connected"]):
         store.set(uid, mode="paper")
@@ -363,7 +1210,21 @@ async def process_user(store, md, notify: Notify, u: dict, sigs: dict, decision,
         await notify(uid, t(L, "live_blocked"))
         live = False
 
+    if store.meta_get(f"pending_order:{uid}") and u.get("connected"):
+        await _recover_pending_entry(store, notify, u)
     await manage_positions(store, md, notify, u, live)
+
+    # Capital or pause settings may have changed during the exchange reconciliation await.
+    # Use the latest amount for portfolio sizing and never place a new order after a pause/re-consent.
+    u = store.user(uid)
+    L, alloc = u["lang"], float(u["amount"] or 0.0)
+    live = u["mode"] == "live" and config.live_allowed(uid) and bool(u["connected"])
+    if u.get("paused") or u.get("consent_ver") != config.DISCLAIMER_VERSION or alloc <= 0 or not u.get("strategy"):
+        return
+
+    if store.meta_get(f"trade_halt:{uid}"):
+        store.log(uid, "trading_halted", str(store.meta_get(f"trade_halt:{uid}")))
+        return
 
     equity, realized = await _equity(store, md, uid, alloc)
     today = _today(now_ms)
@@ -379,9 +1240,13 @@ async def process_user(store, md, notify: Notify, u: dict, sigs: dict, decision,
                 px = await md.last_price(p["inst"])
                 grid_pnl = None
                 if p["strategy"] == "grid":
-                    grid_pnl = await _grid_stop_pnl(md, uid, p, live, px)
-                elif live:
-                    await okx.close_position(uid, p["inst"], await okx.pos_mode(uid), p["side"])
+                    grid_pnl = await _grid_stop_pnl(md, uid, p, p.get("mode") == "live", px)
+                    if p.get("mode") == "live":
+                        await _close(store, notify, L, p, px, "kill switch", pnl=grid_pnl)
+                        continue
+                elif p.get("mode") == "live":
+                    await _close_live_managed(store, notify, L, p, "kill switch")
+                    continue
                 await _close(store, notify, L, p, px, "kill switch", pnl=grid_pnl)
             except Exception as e:
                 log.warning("kill close failed: %s", e)
@@ -396,9 +1261,35 @@ async def process_user(store, md, notify: Notify, u: dict, sigs: dict, decision,
             await notify(uid, t(L, "daily_cap"))
         return
 
+    # Existing positions were managed and risk limits checked above. Do not create new exposure during owner maintenance.
+    if config.NEW_ENTRIES_PAUSED:
+        pause_day = int(today.replace("-", ""))
+        if not store.seen(uid, "owner_entry_pause", "-", pause_day):
+            store.mark_seen(uid, "owner_entry_pause", "-", pause_day)
+            store.log(uid, "owner_entry_pause", "existing positions remain under management")
+            await notify(uid, t(L, "owner_entry_pause"))
+        return
+
     strat_ids = decision.strategies if u["strategy"] == "auto" else [u["strategy"]]
     if u["strategy"] == "auto":
-        store.set(uid, last_decision=decision.why_ar + "|||" + decision.why_en)
+        decision_text = decision.why_ar + "|||" + decision.why_en
+        if decision_text != u.get("last_decision"):
+            store.set(uid, last_decision=decision_text)
+            try:
+                store.record_research_snapshot(
+                    now_ms, "auto_allocation", "",
+                    f"{_today(now_ms)}:{getattr(decision, 'market_state', 'unknown')}:{decision_text[-80:]}",
+                    {"strategies": list(decision.strategies),
+                     "weights": dict(getattr(decision, "weights", {}) or {}),
+                     "market_state": getattr(decision, "market_state", "unknown"),
+                     "risk_scale": float(getattr(decision, "risk_scale", 0.0)),
+                     "btc_bias": getattr(decision, "btc_bias", None)},
+                )
+            except Exception:
+                log.warning("Auto research snapshot write failed for user %s", uid)
+    if getattr(decision, "market_state", "unknown") == "unknown":
+        store.log(uid, "market_data_block", "BTC daily regime is unknown; no new entries")
+        return
     open_pos = store.open_positions(uid)
     weights = getattr(decision, "weights", None) or {}
     for sid in strat_ids:
@@ -419,20 +1310,32 @@ async def process_user(store, md, notify: Notify, u: dict, sigs: dict, decision,
                 continue
             if len([p for p in open_pos if p["strategy"] == sid]) >= strat.max_positions:
                 continue
-            if await _open(store, md, notify, u, strat, sig, live, open_pos, share):
+            if await _open(store, md, notify, u, strat, sig, live, open_pos, share,
+                           getattr(decision, "risk_scale", 1.0)):
                 open_pos = store.open_positions(uid)
 
 
 async def manage_card_trades(store, md, notify: Notify, skip_ids: set) -> None:
-    """Positions opened by tapping a signal card belong to users who may not be auto-trading: keep their stops/targets managed."""
-    for u in store.users_with_open_positions(config.DISCLAIMER_VERSION):
-        if u["tg_id"] in skip_ids:
+    """Keep card/manual positions and pending exchange orders reconciled even for paused users."""
+    candidates = {u["tg_id"]: u for u in store.users_with_open_positions(config.DISCLAIMER_VERSION)}
+    candidates.update({u["tg_id"]: u for u in store.users_with_pending_orders(config.DISCLAIMER_VERSION)})
+    for uid, u in candidates.items():
+        if uid in skip_ids:
             continue
-        live = u["mode"] == "live" and config.live_allowed(u["tg_id"]) and bool(u["connected"])
         try:
+            if store.meta_get(f"pending_order:{uid}") and u.get("connected"):
+                await _recover_pending_entry(store, notify, u)
+            positions = store.open_positions(uid)
+            if not positions:
+                continue
+            has_live = any(p.get("mode") == "live" for p in positions)
+            live = has_live and bool(u["connected"])
             await manage_positions(store, md, notify, u, live)
-        except Exception:
-            log.exception("card-trade management failed for %s", u["tg_id"])
+        except Exception as exc:
+            if _is_auth_lost(exc):
+                await _relink_notice(store, notify, u)
+            else:
+                log.exception("card/pending-order management failed for %s", uid)
 
 
 class _CardStrategy:
@@ -447,6 +1350,8 @@ async def open_from_card(store, md, notify: Notify, uid: int, inst: str, side: s
     u = store.user(uid)
     if not u["amount"]:
         return "need_amount"
+    if config.NEW_ENTRIES_PAUSED:
+        return "paused"
     live = u["mode"] == "live"
     if live and not (config.live_allowed(uid) and u["connected"]):
         store.set(uid, mode="paper")
@@ -492,24 +1397,105 @@ async def feed_tick(store, send, md=marketdata, now: float | None = None) -> int
     return sent
 
 
+# ---------------------------------------------------------------- independent forward-paper observer
+_FORWARD_PAPER_TASK = None
+
+
+def schedule_forward_paper(store, md, now_ms: int, sigs: dict | None = None, decision=None) -> None:
+    """Run isolated virtual portfolios every five minutes without blocking live position management."""
+    global _FORWARD_PAPER_TASK
+    import asyncio
+    if _FORWARD_PAPER_TASK is not None and not _FORWARD_PAPER_TASK.done():
+        return
+    if not forward_paper.is_due(store, now_ms):
+        return
+
+    async def run_observer():
+        try:
+            local_sigs, local_decision = sigs, decision
+            if local_sigs is None or local_decision is None:
+                local_sigs = await gather_signals(md, now_ms, store)
+                try:
+                    btc_rows = await md.candles("BTC-USDT-SWAP", "1D", HISTORY)
+                except Exception:
+                    btc_rows = []
+                local_decision = regime.choose(
+                    btc_rows,
+                    len(local_sigs.get("trend", [])),
+                    len(local_sigs.get("lottery", [])),
+                    len(local_sigs.get("copy", [])),
+                    len(local_sigs.get("grid", [])),
+                )
+                local_decision.btc_bias = regime.btc_bias(btc_rows)
+                record_auto_decision(store, local_decision, local_sigs, now_ms)
+            await forward_paper.update(store, md, local_sigs, local_decision, now_ms)
+        except Exception:
+            log.exception("forward-paper observer failed")
+
+    try:
+        _FORWARD_PAPER_TASK = asyncio.create_task(run_observer())
+    except RuntimeError:
+        log.warning("forward-paper observer could not start outside an event loop")
+
+
+async def await_forward_paper() -> None:
+    """Let one-shot scheduler processes flush the non-blocking paper observer before exit."""
+    task = _FORWARD_PAPER_TASK
+    if task is not None and not task.done():
+        await task
+
+
 # ---------------------------------------------------------------- public entry points
+RELINK_EVERY = 6 * 3600          # a lost OKX login is announced at most once every 6 hours per user
+_relink_sent: dict[int, float] = {}
+
+
+async def _relink_notice(store, notify: Notify, u: dict) -> None:
+    """The user's OKX login can no longer be read: the bot cannot see, manage or close their live positions until they relink."""
+    uid = u["tg_id"]
+    if time.time() - _relink_sent.get(uid, 0) < RELINK_EVERY:
+        return
+    _relink_sent[uid] = time.time()
+    store.log(uid, "login_lost")
+    await notify(uid, t(u["lang"], "relink_needed"))
+
+
+USER_TIMEOUT_S = 150      # upper bound for one user's whole tick (several OKX CLI calls, each with its own 45 s limit)
+
+
 async def tick(store, notify: Notify, md=marketdata, now: float | None = None) -> int:
     """Evaluate all active users once. Returns the number of users processed."""
     started = time.time()
     now_ms = int((now or started) * 1000)
     users = store.active_users(config.DISCLAIMER_VERSION)
     store.meta_set("hb_ts", int(started))                       # heartbeat: the status screen shows how long ago the engine last ran
+    store.maintenance(now_ms)                                   # once a day: retention + database backup (never raises)
+    # Research sampling is independent of user activity. It remains paper-only and does
+    # not place orders or alter the management priority for existing positions.
+    schedule_research_context(store, md, now_ms)
     if not users:
+        schedule_forward_paper(store, md, now_ms)
         await manage_card_trades(store, md, notify, set())
         store.meta_set("hb_ms", int((time.time() - started) * 1000)); store.meta_set("hb_users", 0)
         return 0
-    sigs = await gather_signals(md, now_ms)
+    sigs = await gather_signals(md, now_ms, store)
     try:
         btc = await md.candles("BTC-USDT-SWAP", "1D", HISTORY)
     except Exception:
         btc = []
-    decision = regime.choose(btc, len(sigs.get("trend", [])), len(sigs.get("lottery", [])), len(sigs.get("copy", [])), len(sigs.get("grid", [])))
+    pro_promoted = strategy_governor.is_active(store, now_ms)
+    decision = regime.choose(
+        btc,
+        len(sigs.get("trend", [])),
+        len(sigs.get("lottery", [])),
+        len(sigs.get("copy", [])),
+        len(sigs.get("grid", [])),
+        momentum4h_signals=len(sigs.get("momentum4h", [])),
+        pro_promoted=pro_promoted,
+    )
     decision.btc_bias = regime.btc_bias(btc)
+    record_auto_decision(store, decision, sigs, now_ms)
+    schedule_forward_paper(store, md, now_ms, sigs=sigs, decision=decision)
     import asyncio
     sem = asyncio.Semaphore(5)          # each live user needs several exchange calls: bound the parallelism
     done = 0
@@ -518,10 +1504,17 @@ async def tick(store, notify: Notify, md=marketdata, now: float | None = None) -
         nonlocal done
         async with sem:
             try:
-                await process_user(store, md, notify, u, sigs, decision, now_ms)
+                await asyncio.wait_for(process_user(store, md, notify, u, sigs, decision, now_ms), timeout=USER_TIMEOUT_S)
                 done += 1
+            except asyncio.TimeoutError:                           # one stuck exchange call must not stall every other user
+                log.warning("user %s: tick timed out after %ss", u["tg_id"], USER_TIMEOUT_S)
+                store.log(u["tg_id"], "tick_timeout", f"{USER_TIMEOUT_S}s")
             except Exception as e:
-                log.exception("user %s failed", u["tg_id"])
+                if isinstance(e, okx_client.OkxError) and okx_client.is_auth_lost(e):
+                    log.warning("user %s: OKX login lost", u["tg_id"])
+                    await _relink_notice(store, notify, u)
+                else:
+                    log.exception("user %s failed", u["tg_id"])
                 store.log(u["tg_id"], "tick_error", repr(e))
 
     await asyncio.gather(*(one(u) for u in users))

@@ -21,6 +21,8 @@ LIVE_ALLOWLIST = _ids("LIVE_ALLOWLIST") | ADMIN_IDS
 # Operator switch: when true, every user who linked their own OKX account, set an amount and confirmed live mode may trade live.
 # Each user still has to opt in themselves; nothing is switched to live on their behalf.
 LIVE_ALL_USERS = os.getenv("LIVE_ALL_USERS", "true").strip().lower() == "true"
+# Owner-wide maintenance gate: existing positions remain managed; only new entries are paused.
+NEW_ENTRIES_PAUSED = os.getenv("NEW_ENTRIES_PAUSED", "false").strip().lower() == "true"
 
 
 def live_allowed(tg_id: int) -> bool:
@@ -34,7 +36,7 @@ PRESET_AMOUNTS = (10, 20, 50, 75, 100)
 MIN_AMOUNT = 10.0
 MAX_AMOUNT = float(os.getenv("MAX_AMOUNT", "1000"))
 
-DISCLAIMER_VERSION = "2026-12-19-v1"
+DISCLAIMER_VERSION = "2026-12-21-v2"
 HEALTH_PORT = int(os.getenv("PORT", os.getenv("HEALTH_PORT", "0")) or 0)  # >0 => tiny HTTP health endpoint (Render keep-alive)
 # Webhook mode (for hosts that sleep when idle, e.g. Ample): set WEBHOOK_URL (public https base) and WEBHOOK_SECRET.
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")

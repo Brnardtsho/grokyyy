@@ -1,8 +1,9 @@
 import os, sys, tempfile, time, unittest
+import json
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
-import config, engine
+import config, engine, risk, regime
 from marketdata import Candle
 from store import Store
 
@@ -25,10 +26,10 @@ class FakeMD:
 
 
 def breakout_series(now_ms):
-    """80 flat bars then a breakout bar that closed 1h ago."""
+    """130 flat daily bars plus a recent breakout; enough history for the BTC regime classifier."""
     last_ts = now_ms - DAY - HOUR
-    base = last_ts - 80 * DAY
-    cs = [Candle(base + i * DAY, 100, 101, 99, 100, 1000.0) for i in range(80)]
+    base = last_ts - 130 * DAY
+    cs = [Candle(base + i * DAY, 100, 101, 99, 100, 1000.0) for i in range(130)]
     cs.append(Candle(last_ts, 100, 112, 100, 110, 2000.0))
     return cs
 
@@ -62,7 +63,9 @@ class PaperEngineTests(unittest.IsolatedAsyncioTestCase):
         p = pos[0]
         self.assertEqual((p["inst"], p["side"], p["mode"]), (BTC, "long", "paper"))
         dist = (p["entry"] - p["stop"]) / p["entry"]
-        self.assertAlmostEqual(p["notional"] * dist, 1.5, places=2)           # stop-out loses 1.5% of 100
+        market_risk_scale = engine.regime.classify_market(self.md.c[(BTC, "1D")]).risk_scale
+        self.assertLessEqual(risk.trade_risk_amount(p["notional"], p["entry"], p["stop"]),
+                             100.0 * risk.RISK_PER_TRADE_PCT * market_risk_scale + 1e-8)
         self.assertLessEqual(p["notional"], 300.0)
         self.assertTrue(any("Position opened" in m for _, m in self.notes.msgs))
         await engine.tick(self.store, self.notes, self.md, self.now + 60)      # same bar: no second entry
@@ -77,7 +80,8 @@ class PaperEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.open_positions(1), [])
         closed = self.store.closed_positions(1)[0]
         self.assertAlmostEqual(closed["exit_price"], p["stop"])
-        self.assertTrue(-1.8 < closed["pnl"] < -1.4)                          # about -1.5 plus costs
+        expected_loss = risk.trade_risk_amount(p["notional"], p["entry"], p["stop"])
+        self.assertAlmostEqual(closed["pnl"], -expected_loss, places=6)
         self.assertTrue(any("closed" in m for _, m in self.notes.msgs))
 
     async def test_candle_before_entry_does_not_trigger_stop(self):
@@ -109,15 +113,17 @@ class PaperEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("15%" in m for _, m in self.notes.msgs))
         self.assertEqual(self.store.open_positions(1), [])
 
-    async def test_small_amount_that_cannot_size_is_skipped_with_reason(self):
+    async def test_paper_mode_can_simulate_below_the_exchange_minimum(self):
         make_user(self.store, uid=2, amount=10.0)
-        self.md.instrument = None
         async def inst(_):
-            return {"ctVal": 1.0, "minSz": 1.0, "lotSz": 1.0, "tickSz": 0.1}   # min contract = 110 notional > 10*3
+            return {"ctVal": 1.0, "minSz": 1.0, "lotSz": 1.0, "tickSz": 0.1}
         self.md.instrument = inst
         await engine.tick(self.store, self.notes, self.md, self.now)
-        self.assertEqual(self.store.open_positions(2), [])
-        self.assertTrue(any(u == 2 and "Could not enter" in m for u, m in self.notes.msgs))
+        positions = self.store.open_positions(2)
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0]["mode"], "paper")
+        self.assertLess(positions[0]["notional"], 110.0)  # paper sizing is not constrained by live OKX lot minima
+        self.assertTrue(any(u == 2 and "Position opened" in m for u, m in self.notes.msgs))
 
     async def test_paused_user_is_ignored(self):
         self.store.set(1, paused=1)
@@ -165,10 +171,18 @@ class LiveGateTests(unittest.IsolatedAsyncioTestCase):
             async def pos_mode(self, uid): return "net_mode"
             async def usdt_balance(self, uid): return {"available": 1000.0, "equity": 1000.0}
             async def set_leverage(self, uid, inst, lev, mode): calls.append(("lev", inst, lev))
-            async def place_market(self, uid, inst, side, contracts, stop, tp, tick, mode):
-                calls.append(("place", inst, side, contracts, stop, tp))
-                self.open = [{"instId": inst, "avgPx": "110.4", "pos": str(contracts)}]
-            async def close_position(self, uid, inst, mode, side): calls.append(("close", inst))
+            async def place_market(self, uid, inst, side, contracts, stop, tp, tick, mode, cl_ord_id=None):
+                calls.append(("place", inst, side, contracts, stop, tp, cl_ord_id))
+                self.open = [{"instId": inst, "avgPx": "110.4", "pos": str(contracts),
+                              "posSide": "net", "posId": "p1"}]
+                return {"ordId": "order-1", "state": "filled"}
+            async def order_details(self, uid, inst, *, ord_id=None, cl_ord_id=None):
+                return {"ordId": "order-1", "state": "filled", "accFillSz": self.open[0]["pos"]}
+            async def close_position(self, uid, inst, mode, side, expected_contracts=None): calls.append(("close", inst))
+            async def position_history(self, uid, inst):
+                return [{"instId": inst, "posId": "p1", "direction": "long",
+                         "cTime": str(int(time.time() * 1000)), "closeAvgPx": "108.0",
+                         "realizedPnl": "-1.70", "type": "2"}]
 
         fake = FakeOkx()
         engine.okx = fake
@@ -181,13 +195,60 @@ class LiveGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("lev", BTC, 3), calls)
         p = self.store.open_positions(1)[0]
         self.assertEqual((p["mode"], p["entry"]), ("live", 110.4))              # real fill price from the exchange
-        # the exchange closes it (stop hit): the next tick reconciles and records an estimated close
+        # The exchange closes it; the next tick books only OKX's settled realized P&L.
         fake.open = []
         first_full_hour = ((p["opened_ts"] + HOUR - 1) // HOUR) * HOUR
         self.md.c[(BTC, "1H")] = [Candle(first_full_hour, 110, 110, p["stop"] - 1, p["stop"], 1.0)]
         await engine.tick(self.store, self.notes, self.md, self.now + 3600)
         self.assertEqual(self.store.open_positions(1), [])
-        self.assertTrue(any("on the exchange" in m for _, m in self.notes.msgs))
+        self.assertAlmostEqual(self.store.closed_positions(1)[0]["pnl"], -1.70)
+        self.assertTrue(any("-1.70" in m for _, m in self.notes.msgs))
+
+    async def test_live_partial_market_fill_cancels_remainder_and_tracks_only_filled_size(self):
+        calls = []
+
+        class PartialOkx:
+            OkxError = RuntimeError
+            contracts_for = staticmethod(engine.okx_client.contracts_for)
+            def __init__(self):
+                self.open_reads = 0
+                self.detail_reads = 0
+                self.desired = 0.0
+                self.filled = 0.0
+                self.exposure = []
+            async def open_positions(self, uid):
+                self.open_reads += 1
+                return [] if self.open_reads == 1 else list(self.exposure)
+            async def pos_mode(self, uid): return "net_mode"
+            async def usdt_balance(self, uid): return {"available": 1000.0, "equity": 1000.0}
+            async def set_leverage(self, uid, inst, lev, mode): pass
+            async def place_market(self, uid, inst, side, contracts, stop, tp, tick, mode, cl_ord_id=None):
+                self.desired = contracts
+                self.filled = contracts * 0.4
+                self.exposure = [{"instId": inst, "avgPx": "110.5", "pos": str(self.filled),
+                                  "posSide": "net", "posId": "partial-p1"}]
+                return {"ordId": "partial-order", "state": "partially_filled"}
+            async def order_details(self, uid, inst, *, ord_id=None, cl_ord_id=None):
+                self.detail_reads += 1
+                state = "partially_filled" if self.detail_reads == 1 else "canceled"
+                return {"ordId": "partial-order", "state": state,
+                        "accFillSz": str(self.filled), "avgPx": "110.5"}
+            async def cancel_order(self, uid, inst, *, ord_id=None, cl_ord_id=None):
+                calls.append(("cancel", inst, ord_id or cl_ord_id))
+                return {"ordId": ord_id or "partial-order", "state": "canceled"}
+
+        fake = PartialOkx()
+        engine.okx = fake
+        config.LIVE_ENABLED, config.LIVE_ALLOWLIST = True, {1}
+        await engine.tick(self.store, self.notes, self.md, self.now)
+
+        self.assertEqual(calls, [("cancel", BTC, "partial-order")])
+        positions = self.store.open_positions(1)
+        self.assertEqual(len(positions), 1)
+        self.assertAlmostEqual(positions[0]["contracts"], fake.filled)
+        self.assertAlmostEqual(positions[0]["notional"], fake.filled * 0.01 * 110.5)
+        self.assertFalse(self.store.meta_get("pending_order:1"))
+        self.assertFalse(self.store.meta_get("trade_halt:1"))
 
     async def test_live_order_failure_opens_nothing(self):
         class BadOkx:
@@ -197,12 +258,14 @@ class LiveGateTests(unittest.IsolatedAsyncioTestCase):
             async def pos_mode(self, uid): return "net_mode"
             async def usdt_balance(self, uid): return {"available": 1000.0, "equity": 1000.0}
             async def set_leverage(self, uid, *a): pass
-            async def place_market(self, *a): raise RuntimeError("rejected")
+            async def place_market(self, *a, **kw): raise RuntimeError("rejected")
+            async def order_details(self, *a, **kw): raise RuntimeError("order lookup unavailable")
         engine.okx = BadOkx()
         config.LIVE_ENABLED, config.LIVE_ALLOWLIST = True, {1}
         await engine.tick(self.store, self.notes, self.md, self.now)
         self.assertEqual(self.store.open_positions(1), [])
-        self.assertTrue(any("failed" in m for _, m in self.notes.msgs))
+        self.assertTrue(any("could not be confirmed" in m for _, m in self.notes.msgs))
+        self.assertTrue(self.store.meta_get("trade_halt:1"))
 
     async def test_live_skips_instrument_the_user_already_holds(self):
         calls = []
@@ -238,6 +301,180 @@ class LiveGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [])
         self.assertTrue(any("does not cover the required margin" in m for _, m in self.notes.msgs))
 
+
+
+class ClosedBeforeAdoptionTests(unittest.IsolatedAsyncioTestCase):
+    async def _recover(self, history_rows):
+        store = Store(Path(tempfile.mkdtemp()) / "closed-before-adoption.sqlite3")
+        now_ms = int(time.time() * 1000)
+        pending = {
+            "cl_ord_id": "client-order-closed-1", "strategy": "trend", "inst": BTC,
+            "side": "long", "entry": 100.0, "stop": 95.0, "tp": None,
+            "reason": "automated trend signal", "ct_val": 0.01,
+            "desired_contracts": 2.0, "ord_id": "exchange-order-closed-1",
+            "created_ts": now_ms // 1000, "created_ts_ms": now_ms,
+        }
+        store.meta_set("pending_order:1", json.dumps(pending))
+        store.meta_set("trade_halt:1", f"{BTC}:pending_order_reconciliation")
+
+        class SettledOKX:
+            async def order_details(self, uid, inst, cl_ord_id=None):
+                return {"ordId": "exchange-order-closed-1", "state": "filled", "accFillSz": "2"}
+            async def open_positions(self, uid):
+                return []
+            async def position_history(self, uid, inst):
+                return history_rows
+
+        old_okx = engine.okx
+        engine.okx = SettledOKX()
+        notes = Notes()
+        try:
+            result = await engine._recover_pending_entry(store, notes, {"tg_id": 1, "lang": "en"})
+        finally:
+            engine.okx = old_okx
+        return store, notes, result, now_ms
+
+    async def test_filled_position_closed_before_adoption_uses_settled_okx_pnl(self):
+        now_ms = int(time.time() * 1000)
+        row = {
+            "instId": BTC, "posId": "position-closed-1", "direction": "long",
+            "cTime": str(now_ms), "uTime": str(now_ms + 30_000),
+            "openAvgPx": "100.1", "closeAvgPx": "98.0",
+            "openMaxPos": "2", "closeTotalPos": "2", "realizedPnl": "-4.5",
+        }
+        store, notes, recovered, expected_open = await self._recover([row])
+        self.assertTrue(recovered)
+        self.assertEqual(store.open_positions(1), [])
+        closed = store.closed_positions(1, None)
+        self.assertEqual(len(closed), 1)
+        self.assertAlmostEqual(closed[0]["pnl"], -4.5)
+        self.assertEqual(closed[0]["exchange_pos_id"], "position-closed-1")
+        self.assertEqual(closed[0]["opened_ts"], int(row["cTime"]))
+        self.assertIsNone(store.meta_get("pending_order:1"))
+        self.assertEqual(store.meta_get("trade_halt:1"), "")
+
+    async def test_unrelated_manual_position_fails_strict_settlement_fingerprint(self):
+        base_ms = int(time.time() * 1000)
+        unrelated = [
+            {"instId": BTC, "posId": "manual-price", "direction": "long",
+             "cTime": str(base_ms), "uTime": str(base_ms + 10_000),
+             "openAvgPx": "102.0", "closeAvgPx": "103.0", "openMaxPos": "2",
+             "closeTotalPos": "2", "realizedPnl": "1.0"},
+            {"instId": BTC, "posId": "manual-time", "direction": "long",
+             "cTime": str(base_ms - 5 * 60_000), "uTime": str(base_ms + 10_000),
+             "openAvgPx": "100.1", "closeAvgPx": "101.0", "openMaxPos": "2",
+             "closeTotalPos": "2", "realizedPnl": "1.0"},
+            {"instId": BTC, "direction": "long",
+             "cTime": str(base_ms), "uTime": str(base_ms + 10_000),
+             "openAvgPx": "100.1", "closeAvgPx": "101.0", "openMaxPos": "2",
+             "closeTotalPos": "2", "realizedPnl": "1.0"},
+            {"instId": BTC, "posId": "manual-size", "direction": "long",
+             "cTime": str(base_ms), "uTime": str(base_ms + 10_000),
+             "openAvgPx": "100.1", "closeAvgPx": "101.0", "openMaxPos": "2.02",
+             "closeTotalPos": "2.02", "realizedPnl": "1.0"},
+        ]
+        for row in unrelated:
+            store, _, recovered, _ = await self._recover([row])
+            self.assertFalse(recovered)
+            self.assertTrue(store.meta_get("pending_order:1"))
+            self.assertIn("pending_closed_order_reconciliation", store.meta_get("trade_halt:1"))
+            self.assertEqual(store.closed_positions(1, None), [])
+
+    async def test_ambiguous_settled_rows_keep_order_pending_and_block_entries(self):
+        now_ms = int(time.time() * 1000)
+        rows = [
+            {"instId": BTC, "posId": "position-a", "direction": "long",
+             "cTime": str(now_ms), "uTime": str(now_ms + 10_000),
+             "openAvgPx": "100.1", "closeAvgPx": "98", "openMaxPos": "2",
+             "closeTotalPos": "2", "realizedPnl": "-4.5"},
+            {"instId": BTC, "posId": "position-b", "direction": "long",
+             "cTime": str(now_ms + 1_000), "uTime": str(now_ms + 11_000),
+             "openAvgPx": "100.1", "closeAvgPx": "98", "openMaxPos": "2",
+             "closeTotalPos": "2", "realizedPnl": "-4.5"},
+        ]
+        store, _, recovered, _ = await self._recover(rows)
+        self.assertFalse(recovered)
+        self.assertTrue(store.meta_get("pending_order:1"))
+        self.assertIn("pending_closed_order_reconciliation", store.meta_get("trade_halt:1"))
+        self.assertEqual(store.closed_positions(1, None), [])
+
+
+class OwnerEntryPauseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_keeps_managing_existing_positions_and_blocks_new_ones(self):
+        old_pause = config.NEW_ENTRIES_PAUSED
+        try:
+            config.NEW_ENTRIES_PAUSED = True
+            store = Store(Path(tempfile.mkdtemp()) / "paused.sqlite3")
+            md = FakeMD()
+            now = time.time()
+            md.c[(BTC, "1D")] = breakout_series(int(now * 1000))
+            md.px[BTC] = 110.0
+            md.px["ETH-USDT-SWAP"] = 101.0
+            notes = Notes()
+            make_user(store, strategy="trend")
+            existing_id = store.add_position(
+                1, strategy="trend", inst="ETH-USDT-SWAP", side="long",
+                mode="paper", notional=20.0, contracts=None,
+                entry=100.0, stop=90.0, tp=None, reason="pre-maintenance",
+            )
+            await engine.tick(store, notes, md, now)
+            positions = store.open_positions(1)
+            self.assertEqual([p["id"] for p in positions], [existing_id])
+            self.assertTrue(any(u == 1 and "Maintenance pause" in m for u, m in notes.msgs))
+        finally:
+            config.NEW_ENTRIES_PAUSED = old_pause
+
+    async def test_signal_card_cannot_bypass_maintenance_pause(self):
+        old_pause = config.NEW_ENTRIES_PAUSED
+        try:
+            config.NEW_ENTRIES_PAUSED = True
+            store = Store(Path(tempfile.mkdtemp()) / "paused-card.sqlite3")
+            make_user(store, strategy="trend")
+            md = FakeMD()
+            notes = Notes()
+            result = await engine.open_from_card(
+                store, md, notes, 1, BTC, "long", 100.0, 0.02
+            )
+            self.assertEqual(result, "paused")
+            self.assertEqual(store.open_positions(1), [])
+        finally:
+            config.NEW_ENTRIES_PAUSED = old_pause
+
+
+
+class ForwardResearchSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_market_context_is_persisted_without_a_trading_signal(self):
+        store = Store(Path(tempfile.mkdtemp()) / "forward.sqlite3")
+        class ResearchMD:
+            async def derivatives_context(self, inst):
+                return {
+                    "instrument": inst, "funding_rate": 0.0001,
+                    "open_interest": 1000.0, "oi_change_10m_pct": 0.5,
+                    "oi_sample_ts": 1_800_000_000, "spread_pct": 0.0002,
+                    "bid_depth_10bps_usdt": 5000.0, "ask_depth_10bps_usdt": 6000.0,
+                    "book_imbalance_10bps": -0.09, "book_timestamp": 1_800_000_000_000,
+                    "sampled_at": 1_800_000_000,
+                }
+            async def candles(self, inst, bar="1D", limit=120):
+                return []
+            async def last_price(self, inst):
+                return 100.0
+        result = await engine.sample_research_context(store, ResearchMD(), 1_800_000_000_000)
+        self.assertGreater(result["market_context"], 0)
+        rows = store.research_snapshots("market_context", since_ts=0, limit=1000)
+        self.assertGreater(len(rows), 0)
+        self.assertIn("ask_depth_10bps_usdt", rows[0]["payload"])
+        self.assertTrue(store.meta_get("research_snapshot_last_completed_ms"))
+
+    async def test_auto_decision_records_sleeve_weights_and_signal_counts(self):
+        store = Store(Path(tempfile.mkdtemp()) / "auto-decision.sqlite3")
+        decision = regime.choose(breakout_series(1_800_000_000_000), 1, 0, 0, 0)
+        sig = engine.Signal("trend", BTC, "long", 100.0, 95.0, None, "test signal", 1_800_000_000_000)
+        engine.record_auto_decision(store, decision, {"trend": [sig], "lottery": []}, 1_800_000_000_000)
+        rows = store.research_snapshots("auto_decision", since_ts=0)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("signal_counts", rows[0]["payload"])
+        self.assertIn("weights", rows[0]["payload"])
 
 if __name__ == "__main__":
     unittest.main()
@@ -322,7 +559,202 @@ class ProMomentumEngineTests(unittest.IsolatedAsyncioTestCase):
         pos = await self._run(btc_up=True)
         self.assertEqual([(p["inst"], p["side"], p["strategy"]) for p in pos], [("ETH-USDT-SWAP", "long", "momentum4h")])
         p = pos[0]
-        self.assertAlmostEqual(p["notional"] * (p["entry"] - p["stop"]) / p["entry"], 0.75, places=2)   # 0.75% of 100
+        market_risk_scale = regime.classify_market(self._btc(int(time.time() * 1000), True)).risk_scale
+        self.assertLessEqual(risk.trade_risk_amount(p["notional"], p["entry"], p["stop"]),
+                             100.0 * 0.0075 * market_risk_scale + 1e-8)
 
     async def test_long_blocked_when_btc_regime_is_down(self):
         self.assertEqual(await self._run(btc_up=False), [])
+
+
+class LostLoginTests(unittest.IsolatedAsyncioTestCase):
+    """A user whose stored OKX login can no longer be read is told once, not failed silently every tick."""
+    def setUp(self):
+        self.store = Store(Path(tempfile.mkdtemp()) / "t.sqlite3")
+        self.md = FakeMD()
+        self.now = time.time()
+        self.md.c[(BTC, "1D")] = breakout_series(int(self.now * 1000))
+        self.md.px[BTC] = 110.0
+        self.notes = Notes()
+        make_user(self.store, uid=7)
+        engine._relink_sent.clear()
+        self._orig = engine.process_user
+
+        async def boom(*a, **k):
+            raise engine.okx_client.OkxError("Error: Encryption/decryption failed: Decryption failed Error: No credentials found.")
+        engine.process_user = boom
+
+    def tearDown(self):
+        engine.process_user = self._orig
+        engine._relink_sent.clear()
+
+    async def test_lost_login_is_announced_once(self):
+        await engine.tick(self.store, self.notes, self.md, self.now)
+        await engine.tick(self.store, self.notes, self.md, self.now)
+        relink = [m for u, m in self.notes.msgs if u == 7 and "relink" in m.lower()]
+        self.assertEqual(len(relink), 1)
+
+    async def test_other_errors_send_nothing(self):
+        async def other(*a, **k):
+            raise engine.okx_client.OkxError("timeout")
+        engine.process_user = other
+        await engine.tick(self.store, self.notes, self.md, self.now)
+        self.assertFalse([m for u, m in self.notes.msgs if u == 7 and "relink" in m.lower()])
+
+
+class PendingOrderRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = Store(Path(tempfile.mkdtemp()) / "pending.sqlite3")
+        self.notes = Notes()
+        self.pending = {
+            "cl_ord_id": "client-order-1", "ord_id": "exchange-order-1",
+            "strategy": "trend", "inst": BTC, "side": "long",
+            "entry": 100.0, "stop": 95.0, "tp": None,
+            "reason": "recovered test", "ct_val": 0.01,
+            "desired_contracts": 1.0, "created_ts": int(time.time()),
+        }
+        self.store.meta_set("pending_order:1", __import__("json").dumps(self.pending))
+        self.store.meta_set("trade_halt:1", "BTC pending")
+
+    async def test_active_partial_fill_remains_pending_and_halted(self):
+        class Fake:
+            def __init__(self): self.detail_reads = 0; self.cancel_calls = 0
+            async def order_details(self, *a, **k):
+                self.detail_reads += 1
+                return {"state": "partially_filled", "accFillSz": "0.4", "ordId": "exchange-order-1"}
+            async def cancel_order(self, *a, **k): self.cancel_calls += 1
+            async def open_positions(self, uid):
+                raise AssertionError("active partial order must not be finalized")
+        fake = Fake()
+        old = engine.okx
+        try:
+            engine.okx = fake
+            self.assertFalse(await engine._recover_pending_entry(
+                self.store, self.notes, {"tg_id": 1, "lang": "en"}
+            ))
+        finally:
+            engine.okx = old
+        self.assertEqual((fake.detail_reads, fake.cancel_calls), (2, 1))
+        self.assertTrue(self.store.meta_get("pending_order:1"))
+        self.assertTrue(self.store.meta_get("trade_halt:1"))
+        self.assertEqual(self.store.open_positions(1), [])
+
+    async def test_canceled_partial_fill_recovers_only_matching_exposure(self):
+        class Fake:
+            async def order_details(self, *a, **k):
+                return {"state": "canceled", "accFillSz": "0.4", "ordId": "exchange-order-1"}
+            async def open_positions(self, uid):
+                return [{"instId": BTC, "posSide": "net", "pos": "0.4",
+                         "avgPx": "101.0", "posId": "position-1"}]
+        old = engine.okx
+        try:
+            engine.okx = Fake()
+            self.assertTrue(await engine._recover_pending_entry(
+                self.store, self.notes, {"tg_id": 1, "lang": "en"}
+            ))
+        finally:
+            engine.okx = old
+        positions = self.store.open_positions(1)
+        self.assertEqual(len(positions), 1)
+        self.assertAlmostEqual(positions[0]["contracts"], 0.4)
+        self.assertEqual(positions[0]["exchange_pos_id"], "position-1")
+        self.assertFalse(self.store.meta_get("pending_order:1"))
+
+    async def test_partial_fill_mismatch_stays_pending_for_manual_reconciliation(self):
+        class Fake:
+            async def order_details(self, *a, **k):
+                return {"state": "canceled", "accFillSz": "0.4", "ordId": "exchange-order-1"}
+            async def open_positions(self, uid):
+                return [{"instId": BTC, "posSide": "net", "pos": "0.5",
+                         "avgPx": "101.0", "posId": "position-1"}]
+        old = engine.okx
+        try:
+            engine.okx = Fake()
+            self.assertFalse(await engine._recover_pending_entry(
+                self.store, self.notes, {"tg_id": 1, "lang": "en"}
+            ))
+        finally:
+            engine.okx = old
+        self.assertTrue(self.store.meta_get("pending_order:1"))
+        self.assertIn("pending_position_size_mismatch", self.store.meta_get("trade_halt:1"))
+        self.assertEqual(self.store.open_positions(1), [])
+
+class ExchangeHistoryMatchingTests(unittest.TestCase):
+    def setUp(self):
+        self.opened = 1_800_000_000_000
+        self.pos = {"inst": BTC, "side": "long", "opened_ts": self.opened,
+                    "exchange_pos_id": "pos-expected"}
+
+    def _row(self, pos_id, offset=0, pnl="-1.25"):
+        return {"instId": BTC, "posId": pos_id, "direction": "long",
+                "cTime": str(self.opened + offset), "closeAvgPx": "105.0",
+                "realizedPnl": pnl}
+
+    def test_persisted_position_id_requires_exact_history_identity(self):
+        self.assertIsNone(engine._history_row_for_position([self._row("")], self.pos))
+        self.assertIsNone(engine._history_row_for_position([self._row("other")], self.pos))
+        row = engine._history_row_for_position([self._row("pos-expected")], self.pos)
+        self.assertEqual(row["_bot_realized_pnl"], -1.25)
+
+    def test_legacy_timestamp_fallback_requires_one_candidate(self):
+        legacy = {**self.pos, "exchange_pos_id": None}
+        one = engine._history_row_for_position([self._row("old-1")], legacy)
+        self.assertEqual(one["_bot_realized_pnl"], -1.25)
+        self.assertIsNone(engine._history_row_for_position(
+            [self._row("old-1", 1), self._row("old-2", 2)], legacy
+        ))
+
+    def test_duplicate_rows_for_exact_position_id_are_not_guessed(self):
+        rows = [self._row("pos-expected", 0), self._row("pos-expected", 1, "-2.0")]
+        self.assertIsNone(engine._history_row_for_position(rows, self.pos))
+
+class PausedReconnectNoticeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = Store(Path(tempfile.mkdtemp()) / "paused-reconnect.sqlite3")
+        self.notes = Notes()
+        make_user(self.store, uid=77, mode="live")
+        self.store.set(77, paused=1, connected=1)
+        engine._relink_sent.clear()
+        self._old_okx = engine.okx
+
+    def tearDown(self):
+        engine.okx = self._old_okx
+        engine._relink_sent.clear()
+
+    async def test_paused_live_card_position_notifies_on_lost_okx_login(self):
+        self.store.add_position(
+            77, strategy="trend", inst=BTC, side="long", mode="live",
+            notional=20.0, contracts=0.2, entry=100.0, stop=95.0,
+            tp=None, reason="paused-card-position",
+        )
+
+        class LostCredentials:
+            async def open_positions(self, uid):
+                raise engine.okx_client.OkxError("No credentials found")
+
+        engine.okx = LostCredentials()
+        await engine.manage_card_trades(self.store, FakeMD(), self.notes, set())
+        await engine.manage_card_trades(self.store, FakeMD(), self.notes, set())
+        relink = [m for uid, m in self.notes.msgs if uid == 77 and "relink" in m.lower()]
+        self.assertEqual(len(relink), 1)
+
+    async def test_paused_pending_only_order_notifies_on_lost_okx_login(self):
+        import json
+        pending = {
+            "cl_ord_id": "paused-client-order", "ord_id": None,
+            "strategy": "trend", "inst": BTC, "side": "long",
+            "entry": 100.0, "stop": 95.0, "tp": None,
+            "reason": "paused-pending-order", "ct_val": 0.01,
+            "desired_contracts": 1.0, "created_ts": int(time.time()),
+        }
+        self.store.meta_set("pending_order:77", json.dumps(pending))
+        self.store.meta_set("trade_halt:77", "BTC pending")
+
+        class LostCredentials:
+            async def order_details(self, *a, **k):
+                raise engine.okx_client.OkxError("Decryption failed: No credentials found")
+
+        engine.okx = LostCredentials()
+        await engine.manage_card_trades(self.store, FakeMD(), self.notes, set())
+        relink = [m for uid, m in self.notes.msgs if uid == 77 and "relink" in m.lower()]
+        self.assertEqual(len(relink), 1)
