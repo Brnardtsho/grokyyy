@@ -9,7 +9,7 @@ TXT = {
             "• الاختبارات السابقة لا تضمن النتائج المستقبلية، والاستراتيجيات المستخدمة لم تثبت ربحاً مستقراً.\n"
             "• أنت وحدك المسؤول عن قرار الاستخدام والمبلغ المخصص. لا تخصص مالاً لا تتحمل خسارته.\n"
             "• البوت يعمل افتراضياً بوضع تجريبي (ورقي) بلا أموال حقيقية، والتداول الحقيقي معطل حالياً أو مقيّد.\n"
-            "• لا يطلب البوت أبداً كلمة مرور أو مفتاح API. الوصول يتم برابط ورمز من موقع OKX الرسمي، ويمكنك إلغاؤه في أي وقت بزر «🚪 تسجيل خروج» في القائمة أو من إعدادات حسابك في OKX.\n"
+            "• لا يطلب البوت أبداً كلمة مرور حسابك. الربط الافتراضي يتم برابط ورمز من موقع OKX الرسمي، ويمكنك بدلاً منه اختيار الربط بمفتاح API ترسله بنفسك (بصلاحيتَي القراءة والتداول فقط دون سحب). يمكنك إلغاء الربط في أي وقت بزر «🚪 تسجيل خروج» في القائمة أو من إعدادات حسابك في OKX.\n"
             "• لا يستطيع البوت السحب، ولا يستدعي أي أمر سحب أو تحويل."
         ),
         "agree": "✅ أفهم المخاطر وأوافق",
@@ -62,7 +62,7 @@ TXT = {
             "• Past tests do not guarantee future results, and the strategies used have not shown stable profit.\n"
             "• You alone are responsible for using it and for the amount you allocate. Never allocate money you cannot afford to lose.\n"
             "• By default the bot runs in paper mode with no real money. Real trading is currently disabled or restricted.\n"
-            "• The bot never asks for a password or API key. Access is granted with a link and code on the official OKX site, and you can revoke it any time with the «🚪 Log out» button in the menu or in your OKX account settings.\n"
+            "• The bot never asks for your account password. By default access is granted with a link and code on the official OKX site; alternatively you may choose to link with an API key you send yourself (Read and Trade permissions only, never Withdraw). You can revoke it any time with the «🚪 Log out» button in the menu or in your OKX account settings.\n"
             "• The bot cannot withdraw and never calls withdraw or transfer commands."
         ),
         "agree": "✅ I understand the risks and agree",
@@ -131,6 +131,7 @@ TXT["ar"].update({
     "name_trend": "الاتجاه (Donchian)", "name_lottery": "اختراق الميم (يانصيب)", "name_auto": "التلقائي",
     "desc_trend": ("📈 الاتجاه (Donchian يومي 55/20) على BTC وETH وSOL.\n"
                    "• تدخل عند اختراق أعلى/أدنى 55 يوماً ووقف 2×ATR، وتخرج عند كسر قناة 20 يوماً.\n"
+                   "• في الاتجاه الهابط المؤكد للعملة تدخل بيعاً أبكر عند كسر أدنى 20 يوماً.\n"
                    "• الدليل: اجتازت الاختبار الصارم 2022-2026 بعد الرسوم، لكن بأقصى تراجع 24% وسنة 2025 شبه صفرية.\n"
                    "• العيب: بطيئة (3 إلى 7 صفقات فقط في كل فترة) والعائد السنوي صغير، وقد تمر أسابيع بلا صفقة.\n"
                    "• المخاطرة: 1.5% من مبلغك لكل صفقة، ورافعة حتى 3x."),
@@ -189,6 +190,7 @@ TXT["en"].update({
     "name_trend": "Trend (Donchian)", "name_lottery": "Meme breakout (lottery)", "name_auto": "Auto",
     "desc_trend": ("📈 Trend (daily Donchian 55/20) on BTC, ETH and SOL.\n"
                    "• Enters on a break of the 55-day high/low with a 2xATR stop; exits when the 20-day channel breaks.\n"
+                   "• In a confirmed downtrend of the coin it shorts earlier, on a break of the 20-day low.\n"
                    "• Evidence: passed the strict 2022-2026 test after fees, but with a 24% max drawdown and a flat 2025.\n"
                    "• Weakness: slow (only 3 to 7 trades per window) and a small yearly return; weeks may pass without a trade.\n"
                    "• Risk: 1.5% of your amount per trade, leverage up to 3x."),
@@ -439,7 +441,7 @@ TXT["ar"].update({
         "• هذا نظام تداول آلي تجريبي، وليس مستشاراً مالياً ولا يضمن أي ربح.\n"
         "• تداول العملات الرقمية والعقود الدائمة والرافعة قد يؤدي إلى خسارة جزء من رأس المال أو كله.\n"
         "• يبدأ المستخدم بالوضع التجريبي. بعد ربط حساب OKX برابط ورمز رسميين، وتحديد المبلغ، والتأكيد الصريح، يمكن للمستخدم اختيار التداول الحقيقي عندما يكون متاحاً.\n"
-        "• لا يطلب البوت كلمة مرور أو مفتاح API. لا يستدعي كود البوت أوامر السحب أو التحويل، لكن يجب مراجعة صلاحيات OAuth التي يعرضها موقع OKX قبل الموافقة.\n"
+        "• لا يطلب البوت كلمة مرور حسابك، ولا يستخدم مفتاح API إلا إذا اخترت هذه الطريقة بنفسك. لا يستدعي كود البوت أوامر السحب أو التحويل، لكن يجب مراجعة صلاحيات OAuth التي يعرضها موقع OKX قبل الموافقة.\n"
         "• توجد رسوم تداول وتمويل وانزلاق سعري، وقد تختلف النتائج الفعلية عن المحاكاة. النتائج السابقة لا تضمن المستقبل.\n"
         "• أنت المسؤول عن حسابك وعن المبلغ الذي تخصصه. لا تخصص أموالاً لا تتحمل خسارتها. يمكنك إيقاف فتح الصفقات الجديدة أو إغلاق صفقات البوت من القائمة.\n"
         "• قد يحصل مشغّل البوت على عمولة من OKX أو من الاشتراكات المدفوعة؛ تُعرض أي عمولة أو رسوم بوضوح قبل استخدامها.\n• لمشكلات الفواتير أو الاسترداد استخدم /paysupport."
@@ -453,9 +455,10 @@ TXT["ar"].update({
     "why_grid_min_unavailable": "لم تُرجع OKX الحد الأدنى الدقيق للاستثمار في هذه الشبكة الحقيقية؛ رفض البوت التخمين في الهامش المطلوب.",
     "why_risk_budget_exhausted": "ميزانية المخاطرة المخصصة لهذه الصفقة انتهت.",
     "why_spread_too_wide": "فرق سعر الشراء والبيع أكبر من الحد المسموح.",
-    "reconcile_pending": "⚠️ لم تصل بعد بيانات التسوية النهائية من OKX لصفقة {inst}. أوقف البوت فتح صفقات جديدة حتى يتأكد من الربح أو الخسارة الفعلية. راجع مركزك في OKX.",
-    "position_size_mismatch": "⚠️ حجم مركز {inst} في OKX لا يطابق سجل البوت. أوقفنا فتح صفقات جديدة لحماية مركزك؛ تحقق من أي تعديل يدوي في حسابك.",
-    "order_uncertain": "⚠️ أرسل البوت أمراً على {inst} لكن تعذر التأكد من نتيجته. لن يعيد إرسال الأمر تلقائياً منعاً لتكرار الصفقة، وأوقف فتح صفقات جديدة إلى أن تتم المصالحة.",
+    "reconcile_pending": "ℹ️ ما زالت OKX لم ترسل التسوية النهائية لصفقة {inst}. أعيد المحاولة تلقائياً، والتداول على باقي الأدوات مستمر.",
+    "position_size_mismatch": "⚠️ حجم مركز {inst} في OKX أكبر من سجل البوت أو لا يطابقه (تعديل يدوي على الأرجح). لن ألمس الزيادة، والتداول على باقي الأدوات مستمر.",
+    "order_uncertain": "ℹ️ لم تتأكد بعد نتيجة أمر {inst}. أتحقق منه في OKX دون إعادة إرساله، ثم يستمر التداول تلقائياً.",
+    "stop_missing": "⚠️ لم يظهر أمر وقف الخسارة الخاص بصفقة {inst} في OKX، فتعذّر تحريك الوقف. تحقق من وجود وقف خسارة على المركز في OKX.",
     "panic_managed_result": "🛑 توقف فتح الصفقات الجديدة. صفقات تجريبية أُغلقت: {paper}. طلبات إغلاق صفقات حقيقية أُرسلت: {live}. صفقات تحتاج تحققاً يدوياً أو مصالحة من OKX: {skipped}. قد يستغرق تسجيل التسوية بعض الوقت؛ لا تُلغِ الربط الآن.",
     "logout_blocked_positions": "لا يمكن تسجيل الخروج بينما توجد {n} صفقة يديرها البوت. أوقف التداول ثم أغلق أو سوِّ كل المراكز أولاً؛ حذف الربط الآن يمنع متابعة وقفها وتسويتها.",
     "logout_blocked_pending_order": "لا يمكن تسجيل الخروج بينما توجد أوامر تداول غير محسومة. سيواصل البوت فحص نتيجة الأمر لدى OKX؛ تحقق من مركزك قبل إزالة الربط.",
@@ -481,7 +484,7 @@ TXT["ar"].update({
     "btn_support": "💬 دعم الدفع",
     "desc_momentum4h": "🧠 الاحترافي: زخم 30/90 شمعة على 4 ساعات مع EMA100 وADX ووقف متحرك 2.5×ATR على 10 عقود سائلة، شراءً وبيعاً مع اتجاه BTC اليومي. نتائج 2022-2026 المنشورة خط أساس تاريخي قبل نموذج المخاطر الحالي، ولا تمثل نتيجة النسخة الجديدة أو وعداً بالعائد. يضيف المحرك الآن ميزانية مخاطر للمحفظة وفلاتر سوق لحظية.",
     "desc_trend": "📈 الاتجاه: اختراق قناة Donchian 55/20 على BTC وETH وSOL مع وقف ATR. نتائج الاختبار المنشورة تاريخية وبعينة محدودة؛ يجب انتظار تقرير إعادة الاختبار بعد تحديث أحجام المراكز وميزانية المخاطر قبل الاستناد إليها.",
-    "desc_auto": "🤖 التلقائي: لا يوزع المال بأوزان ثابتة فقط. يصنف حالة BTC اليومية إلى صعود أو هبوط أو عرضي أو انتقالي أو تقلب مرتفع أو بيانات غير كافية. يحسب درجة أدلة كمية من ADX (40%) والزخم 20 يوماً (35%) ومحاذاة EMA (25%) ويخفض المخاطرة مع التقلب. يختار Trend وCopy وMeme، ولا يسمح بشبكة البيع إلا في هبوط مؤكد. يفحص التمويل والسبريد والفائدة المفتوحة قبل الدخول، ويمنع الصفقات عند البيانات المفقودة أو تجاوز مخاطرة المحفظة. يحتفظ بما لا يقل عن 20% نقداً، وقد يبقى نقداً بالكامل. هذا نظام نقاط حتمي قابل للتفسير وليس شبكة عصبية مدربة.",
+    "desc_auto": "🤖 التلقائي: لا يوزع المال بأوزان ثابتة فقط. يصنف حالة BTC اليومية إلى صعود أو هبوط أو عرضي أو انتقالي أو تقلب مرتفع أو بيانات غير كافية. يحسب درجة أدلة كمية من ADX (40%) والزخم 20 يوماً (35%) ومحاذاة EMA (25%) ويخفض المخاطرة مع التقلب. يختار Trend وCopy وMeme، ولا يسمح بشبكة البيع إلا في هبوط مؤكد. وقد يضيف زخم 4 ساعات بحصة لا تتجاوز 5% تحت المراقبة، ويُسحب تلقائياً إن ساء أداؤه. يفحص التمويل والسبريد والفائدة المفتوحة قبل الدخول، ويمنع الصفقات عند البيانات المفقودة أو تجاوز مخاطرة المحفظة. يحتفظ بما لا يقل عن 20% نقداً، وقد يبقى نقداً بالكامل. هذا نظام نقاط حتمي قابل للتفسير وليس شبكة عصبية مدربة.",
     "support_unavailable": "تعذر إرسال طلب الدعم حالياً. احتفظ بإيصال Telegram وحاول مجدداً لاحقاً.",
     "support_received": "تم إرسال طلبك إلى فريق الدعم مع مرجع آخر دفعة مسجلة. احتفظ بإيصال Telegram وأرسل تفاصيل المشكلة عند الحاجة.",
     "refund_admin_only": "هذا الأمر مخصص للمشرف فقط.",
@@ -498,7 +501,7 @@ TXT["en"].update({
         "• This is an experimental automated trading system, not financial advice, and it does not guarantee profit.\n"
         "• Crypto perpetuals and leverage can cause you to lose part or all of the allocated capital.\n"
         "• Users start in paper mode. After linking an OKX account through its official link-and-code flow, setting an allocation and explicitly confirming, a user may choose live mode when available.\n"
-        "• The bot does not ask for passwords or API keys. Its command allowlist does not call withdrawal or transfer commands, but review the OAuth permissions shown by OKX before approving.\n"
+        "• The bot does not ask for your account password and uses an API key only if you choose that method yourself. Its command allowlist does not call withdrawal or transfer commands, but review the OAuth permissions shown by OKX before approving.\n"
         "• Trading fees, funding and slippage apply; actual fills can differ from simulations. Past results do not guarantee future results.\n"
         "• You remain responsible for your account and allocated amount. Never allocate money you cannot afford to lose. You can stop new entries or close bot-managed positions from the menu.\n"
         "• The operator may receive disclosed OKX referral/fee commissions or paid-subscription revenue.\n• For invoice or refund help, use /paysupport."
@@ -512,9 +515,10 @@ TXT["en"].update({
     "why_grid_min_unavailable": "OKX did not return the exact minimum investment for this live grid. The bot refused to guess the required margin.",
     "why_risk_budget_exhausted": "This trade's allocated risk budget is exhausted.",
     "why_spread_too_wide": "The bid/ask spread is wider than the allowed limit.",
-    "reconcile_pending": "⚠️ OKX has not returned final settlement data for {inst}. New entries are halted until the actual result is reconciled. Check the position in OKX.",
-    "position_size_mismatch": "⚠️ The {inst} position size at OKX differs from the bot ledger. New entries are halted for safety; review any manual account changes.",
-    "order_uncertain": "⚠️ An order for {inst} was submitted but its outcome could not be confirmed. It will not be blindly resubmitted; new entries are halted until reconciliation.",
+    "reconcile_pending": "ℹ️ OKX has not sent the final settlement for {inst} yet. I keep retrying; trading on other instruments continues.",
+    "position_size_mismatch": "⚠️ The {inst} position at OKX does not match the bot ledger (likely a manual change). I will not touch the extra size; trading on other instruments continues.",
+    "order_uncertain": "ℹ️ The {inst} order outcome could not be confirmed yet. I am checking OKX without resubmitting it, then trading continues automatically.",
+    "stop_missing": "⚠️ The stop-loss order for {inst} was not found at OKX, so the stop could not be moved. Check that the position has a stop loss in OKX.",
     "panic_managed_result": "🛑 New entries are paused. Paper positions closed: {paper}. Live close requests sent: {live}. Positions needing manual review or OKX reconciliation: {skipped}. Settlement may take time; do not unlink the account yet.",
     "logout_blocked_positions": "Logout is blocked while {n} bot-managed position(s) remain. Pause trading and close or reconcile all positions first; deleting the link now would prevent monitoring and settlement.",
     "logout_blocked_pending_order": "Logout is blocked while an order outcome is unresolved. The bot will keep querying OKX; verify whether a position was created before unlinking.",
@@ -540,7 +544,7 @@ TXT["en"].update({
     "btn_support": "💬 Payment support",
     "desc_momentum4h": "🧠 Pro: 4H 30/90-bar momentum with EMA100, ADX and a 2.5×ATR trailing stop across ten liquid perps, long/short with the BTC daily regime. Published 2022-2026 results are a historical baseline from before the current risk engine; they are not results for this revision or a return promise. The engine now adds portfolio risk budgets and live market-quality filters.",
     "desc_trend": "📈 Trend: Donchian 55/20 breakouts on BTC, ETH and SOL with an ATR stop. Published results are historical and based on a small sample; wait for the rerun using the current sizing and portfolio-risk model before relying on them.",
-    "desc_auto": "🤖 Auto is not just a fixed-weight splitter. It classifies BTC daily conditions as uptrend, downtrend, sideways, transition, high volatility or insufficient data. It computes a transparent evidence score from ADX (40%), 20-day momentum (35%) and EMA alignment (25%), then reduces risk for volatility. It selects Trend, Copy and Meme, and allows Short Grid only in a confirmed downtrend. Funding, spread and open interest are checked before entries; missing data or exhausted portfolio risk blocks new entries. At least 20% stays in cash, and Auto may stay entirely in cash. This is deterministic, explainable scoring—not a trained neural network.",
+    "desc_auto": "🤖 Auto is not just a fixed-weight splitter. It classifies BTC daily conditions as uptrend, downtrend, sideways, transition, high volatility or insufficient data. It computes a transparent evidence score from ADX (40%), 20-day momentum (35%) and EMA alignment (25%), then reduces risk for volatility. It selects Trend, Copy and Meme, and allows Short Grid only in a confirmed downtrend. It may add 4H momentum on probation with at most 5% of your amount; it is removed automatically if its results turn bad. Funding, spread and open interest are checked before entries; missing data or exhausted portfolio risk blocks new entries. At least 20% stays in cash, and Auto may stay entirely in cash. This is deterministic, explainable scoring—not a trained neural network.",
     "support_unavailable": "Payment support could not be forwarded right now. Keep your Telegram receipt and try again later.",
     "support_received": "Your request was forwarded to the support administrators with your latest recorded payment reference. Keep your Telegram receipt and send any additional details if needed.",
     "refund_admin_only": "This command is restricted to administrators.",
@@ -572,7 +576,7 @@ TXT["ar"].update({
     "announcements_off": "🔕 أوقفت الإعلانات العامة. ستظل رسائل صفقاتك وإشعارات الأمان والتداول الضرورية تصلك.",
     "help_text": (
         "❔ دليل الأزرار\n\n"
-        "🔗 ربط حساب OKX: يفتح رابطاً ورمزاً توافق عليهما داخل موقع OKX الرسمي؛ لا ترسل كلمة مرور أو مفتاح API. لا ينقل أموالاً.\n"
+        "🔗 ربط حساب OKX: يفتح رابطاً ورمزاً توافق عليهما داخل موقع OKX الرسمي؛ لا ترسل كلمة مرور. ويمكنك اختيار الربط بمفتاح API (قراءة وتداول فقط، دون سحب) كطريقة بديلة أثبت. لا ينقل أموالاً.\n"
         "💰 المبلغ: يحدد الإجمالي الذي يسمح للمحرك بإدارته، وليس مبلغ إيداع. تغييره لا يوقف البوت، لكن الزيادة في الوضع الحقيقي تتطلب رصيداً حراً إضافياً.\n"
         "➕ إضافة رأس مال: اكتب مقدار الزيادة فقط؛ يضيفه البوت إلى التخصيص الحالي دون إعادة تشغيل. المراكز القائمة تبقى كما هي، والزيادة تؤثر في الصفقات الجديدة.\n"
         "🎯 طريقة التداول: اختر استراتيجية؛ «التلقائي» يوزع رأس المال على الأقسام المؤهلة ولا يفتح صفقة لمجرد وجود رصيد.\n"
@@ -620,7 +624,7 @@ TXT["en"].update({
     "announcements_off": "🔕 Public announcements disabled. Your trade and essential safety notifications will still be delivered.",
     "help_text": (
         "❔ Button guide\n\n"
-        "🔗 Link OKX: opens an official OKX link and one-time code. Never send a password or API key. It does not transfer funds.\n"
+        "🔗 Link OKX: opens an official OKX link and one-time code. Never send a password. You may instead link with an API key (Read and Trade only, never Withdraw) as a more stable alternative. It does not transfer funds.\n"
         "💰 Amount: sets the total budget available to the engine; it is not a deposit. Changing it does not stop the bot. Live increases require additional free balance.\n"
         "➕ Add capital: enter only the increment. It increases the current allocation without restarting. Open positions stay unchanged; future entries use the larger budget.\n"
         "🎯 Trading method: choose a strategy. Auto allocates capital to eligible sleeves; it does not open a trade merely because funds exist.\n"
@@ -700,7 +704,7 @@ TXT["ar"].update({
     "amount_exceeds_balance": "لا يمكن رفع التخصيص بهذا المقدار: الزيادة المطلوبة {need} USDT، بينما الرصيد الحر المتاح في OKX {avail} USDT فقط. لم يتغير التخصيص.",
     "help_text": (
         "❔ دليل الأزرار\n\n"
-        "🔗 ربط OKX: يفتح رابطاً ورمزاً توافق عليهما في موقع OKX الرسمي؛ لا ترسل كلمة مرور أو مفتاح API. لا ينقل أموالاً.\n"
+        "🔗 ربط OKX: يفتح رابطاً ورمزاً توافق عليهما في موقع OKX الرسمي؛ لا ترسل كلمة مرور. ويمكنك اختيار الربط بمفتاح API (قراءة وتداول فقط، دون سحب) كطريقة بديلة أثبت. لا ينقل أموالاً.\n"
         "💰 رأس المال: يعرض التخصيص الحالي ويطلب الإجمالي الجديد. مثال: غيّر 10 إلى 15 بكتابة 15، لا 5. لا يتوقف البوت ولا تتغير المراكز المفتوحة؛ يطبق التخصيص على الصفقات القادمة فقط.\n"
         "🎯 طريقة التداول: اختر استراتيجية؛ «التلقائي» يوزع الميزانية على الأقسام المؤهلة، ويترك النقد غير المستخدم دون استثمار عندما لا توجد فرصة.\n"
         "⚙️ الوضع: تجريبي يحاكي الصفقات، وحقيقي يرسل أوامر إلى حساب OKX المرتبط بعد موافقتك الصريحة.\n"
@@ -736,7 +740,7 @@ TXT["en"].update({
     "amount_exceeds_balance": "The allocation cannot be increased by {need} USDT because your free OKX balance is only {avail} USDT. Nothing was changed.",
     "help_text": (
         "❔ Button guide\n\n"
-        "🔗 Link OKX: opens an official OKX link and one-time code. Never send a password or API key. It does not transfer funds.\n"
+        "🔗 Link OKX: opens an official OKX link and one-time code. Never send a password. You may instead link with an API key (Read and Trade only, never Withdraw) as a more stable alternative. It does not transfer funds.\n"
         "💰 Capital: shows the current allocation and asks for the new total. To change 10 to 15, enter 15, not 5. The bot does not pause and open positions are not resized; only future entries use the new total.\n"
         "🎯 Trading method: choose a strategy. Auto allocates to eligible sleeves and leaves unused capital in cash when there is no valid opportunity.\n"
         "⚙️ Mode: Paper simulates trades; Live sends orders to your linked OKX account after your explicit confirmation.\n"
@@ -758,3 +762,102 @@ TXT["en"].update({
     "stream_report_start": "Calculating the report and unrealized P&L...",
     "stream_report_progress": "Calculating open positions ({done}/{total})..."
 })
+
+
+# ---- connection stability, API-key connection, reorganized menu ----
+TXT["ar"].update({
+    "btn_more": "🧰 المزيد",
+    "btn_oauth": "🔗 الربط عبر موقع OKX (رابط ورمز)",
+    "btn_apikey": "🔑 الربط بمفتاح API",
+    "more_title": "🧰 المزيد من الأدوات والإعدادات 👇",
+    "old_button": "هذا الزر قديم ولم يعد مستخدماً. استخدم أزرار القائمة في الأسفل.",
+    "connect_menu": ("🔗 ربط حساب OKX\n\nاختر طريقة الربط:\n"
+                     "• «🔗 الربط عبر موقع OKX»: رابط ورمز توافق عليهما في موقع OKX الرسمي، دون إرسال أي مفتاح.\n"
+                     "• «🔑 الربط بمفتاح API»: طريقة بديلة أكثر ثباتاً؛ مفتاح API لا تنتهي صلاحيته ولا يرتبط بهوية الخادم مثل جلسة الربط. "
+                     "أنشئ مفتاحاً بصلاحيتَي «قراءة» و«تداول» فقط، دون صلاحية «سحب» أبداً."),
+    "connect_menu_linked": ("✅ حسابك في OKX مرتبط حالياً ({how}).\n\nيمكنك تغيير طريقة الربط من الخيارين أدناه، "
+                            "أو فصل الحساب من «🧰 المزيد» ثم «🚪 تسجيل خروج»."),
+    "conn_via_apikey": "بمفتاح API",
+    "conn_via_oauth": "عبر موقع OKX",
+    "apikey_prompt": ("🔑 الربط بمفتاح API\n\n"
+                      "1) في موقع OKX افتح: الملف الشخصي ← API ← إنشاء مفتاح API.\n"
+                      "2) امنح المفتاح صلاحيتَي «قراءة» و«تداول» فقط، ولا تمنحه صلاحية «سحب» أبداً.\n"
+                      "3) أرسل هنا رسالة واحدة من ثلاثة أسطر بالترتيب:\n"
+                      "<code>API Key</code>\n<code>Secret Key</code>\n<code>Passphrase</code>\n\n"
+                      "سيحذف البوت رسالتك فوراً، ويحفظ المفتاح في مجلدك الخاص على الخادم، ولا يطلب كلمة مرور حسابك أبداً."),
+    "apikey_bad_format": "لم أتعرف على البيانات. أرسل ثلاثة أسطر بالترتيب: API Key ثم Secret Key ثم Passphrase، أو اضغط «↩️ رجوع».",
+    "apikey_invalid": "❌ رفضت OKX هذا المفتاح. تأكد من القيم الثلاث ومن صلاحية «قراءة»، ثم أعد المحاولة من «🔑 الربط بمفتاح API». لم يُحفظ شيء.",
+    "apikey_withdraw": "⛔ رُفض المفتاح لأنه يملك صلاحية «سحب». لحماية أموالك لا يقبل البوت أي مفتاح يستطيع السحب. أنشئ في OKX مفتاحاً جديداً بصلاحيتَي «قراءة» و«تداول» فقط، ثم احذف المفتاح القديم. لم يُحفظ شيء.",
+    "apikey_no_trade": "❌ رُفض المفتاح لأنه للقراءة فقط، ولا يستطيع البوت به فتح الصفقات أو وضع وقف الخسارة. أنشئ مفتاحاً بصلاحيتَي «قراءة» و«تداول» فقط (دون «سحب»). لم يُحفظ شيء.",
+    "sl_restored": "🛡 اختفى وقف الخسارة لصفقة {inst} من OKX، فأعاد البوت وضعه تلقائياً عند {stop}.",
+    "sl_emergency_closed": "🚨 كانت صفقة {inst} بلا وقف خسارة على OKX، وتعذّرت استعادته أو كان السعر قد تجاوزه، فأغلقها البوت فوراً لحمايتك.",
+    "sl_close_failed": "🚨🚨 تنبيه عاجل: صفقة {inst} بلا وقف خسارة على OKX وفشل إغلاقها تلقائياً. أغلقها أو ضع وقف خسارة من تطبيق OKX الآن. سيعيد البوت المحاولة.",
+    "sl_unconfirmed": "⚠️ وقف الخسارة لصفقة {inst} مفقود، ولم يتأكد البوت من نجاح إعادته بسبب مشكلة اتصال. سيتحقق مجدداً في الدورة التالية؛ يُستحسن أن تتحقق من OKX.",
+    "apikey_unverified": "تعذّر الوصول إلى OKX الآن للتحقق من المفتاح بسبب مشكلة اتصال مؤقتة. حاول مرة أخرى بعد قليل.",
+    "apikey_ok": "✅ تم ربط حسابك في OKX بمفتاح API والتحقق منه. هذه الطريقة لا تنتهي صلاحيتها مثل جلسة الربط.",
+    "okx_outage": ("ℹ️ تعذّر الوصول إلى OKX مؤقتاً بسبب مشكلة اتصال، والبوت يعيد المحاولة تلقائياً. ربط حسابك سليم ولا حاجة لإعادة الربط. "
+                   "أوامر وقف الخسارة الموضوعة على المنصة باقية كما هي."),
+    "okx_restored": "✅ عاد الاتصال بـ OKX، واستأنف البوت متابعة حسابك تلقائياً.",
+    "relink_restored": "✅ عاد ربط حسابك في OKX، واستأنف البوت متابعة صفقاتك.",
+})
+TXT["en"].update({
+    "btn_more": "🧰 More",
+    "btn_oauth": "🔗 Link on the OKX website (link + code)",
+    "btn_apikey": "🔑 Link with an API key",
+    "more_title": "🧰 More tools and settings 👇",
+    "old_button": "This button is old and no longer used. Please use the menu buttons at the bottom.",
+    "connect_menu": ("🔗 Link OKX account\n\nChoose a connection method:\n"
+                     "• «🔗 Link on the OKX website»: a link and code you approve on the official OKX site, without sending any key.\n"
+                     "• «🔑 Link with an API key»: a more stable alternative; an API key does not expire and is not tied to the server identity like the link session. "
+                     "Create a key with only «Read» and «Trade» permissions, never «Withdraw»."),
+    "connect_menu_linked": ("✅ Your OKX account is currently linked ({how}).\n\nYou can change the connection method with the options below, "
+                            "or unlink it from «🧰 More» then «🚪 Log out»."),
+    "conn_via_apikey": "with an API key",
+    "conn_via_oauth": "through the OKX website",
+    "apikey_prompt": ("🔑 Link with an API key\n\n"
+                      "1) On OKX open: Profile → API → Create API key.\n"
+                      "2) Give the key only «Read» and «Trade» permissions, never «Withdraw».\n"
+                      "3) Send one message with three lines, in this order:\n"
+                      "<code>API Key</code>\n<code>Secret Key</code>\n<code>Passphrase</code>\n\n"
+                      "The bot deletes your message immediately, stores the key in your private folder on the server, and never asks for your account password."),
+    "apikey_bad_format": "I could not read that. Send three lines in order: API Key, Secret Key, Passphrase, or press «↩️ Back».",
+    "apikey_invalid": "❌ OKX rejected this key. Check the three values and the «Read» permission, then try again from «🔑 Link with an API key». Nothing was saved.",
+    "apikey_withdraw": "⛔ This key was rejected because it has the «Withdraw» permission. To protect your funds the bot never accepts a key that can withdraw. Create a new OKX key with «Read» and «Trade» only, then delete the old one. Nothing was saved.",
+    "apikey_no_trade": "❌ This key was rejected because it is read-only: the bot could not open trades or place stop losses with it. Create a key with «Read» and «Trade» only (no «Withdraw»). Nothing was saved.",
+    "sl_restored": "🛡 The stop loss of {inst} had disappeared from OKX; the bot restored it automatically at {stop}.",
+    "sl_emergency_closed": "🚨 {inst} had no stop loss on OKX, and it could not be restored or the price was already past it, so the bot closed the position to protect you.",
+    "sl_close_failed": "🚨🚨 Urgent: {inst} has no stop loss on OKX and closing it failed. Close it or set a stop loss in the OKX app now. The bot will retry.",
+    "sl_unconfirmed": "⚠️ The stop loss of {inst} is missing and a connection problem left the restore unconfirmed. The bot rechecks next cycle; please also check OKX.",
+    "apikey_unverified": "OKX could not be reached to verify the key because of a temporary connection problem. Please try again shortly.",
+    "apikey_ok": "✅ Your OKX account is linked with an API key and verified. This method does not expire like the link session.",
+    "okx_outage": ("ℹ️ OKX is temporarily unreachable because of a connection problem; the bot keeps retrying automatically. Your link is intact, no relink is needed. "
+                   "Stop-loss orders placed on the exchange stay in place."),
+    "okx_restored": "✅ The connection to OKX is back, and the bot resumed following your account automatically.",
+    "relink_restored": "✅ Your OKX link is back, and the bot resumed following your positions.",
+})
+
+# ---- bot server public IP for OKX "Trusted IPs" (shown to every user) ----
+TXT["ar"].update({
+    "server_ip_note": ("\n\n🌐 عنوان IP العام لخادم البوت (اضغط عليه لنسخه):\n<code>{ip}</code>\n"
+                       "أضف هذا العنوان في OKX إلى «عناوين IP الموثوقة» عند إنشاء مفتاح API أو تعديله، ليبقى المفتاح صالحاً دائماً دون أن تنتهي صلاحيته بعد 14 يوماً."),
+})
+TXT["en"].update({
+    "server_ip_note": ("\n\n🌐 Bot server public IP (tap to copy):\n<code>{ip}</code>\n"
+                       "Add this address to «Trusted IPs» in OKX when creating or editing your API key, so the key stays valid permanently and does not expire after 14 days."),
+})
+
+
+# ---- trading-halt visibility ----
+TXT["ar"].update({
+    "dash_halt": "⏳ أتحقق من أمر لدى OKX ({why}). الصفقات الجديدة تعود تلقائياً بعد التأكد.",
+    "halt_notice": "⚠️ مضت ساعة ولم أستطع التأكد من أمر {inst} في OKX، لذا لا أفتح صفقات جديدة بعد. أواصل المحاولة، وصفقاتك المفتوحة تحت المراقبة. تحقق من ربط OKX.",
+})
+TXT["en"].update({
+    "dash_halt": "⏳ Checking an order with OKX ({why}). New entries resume automatically once it is confirmed.",
+    "halt_notice": "⚠️ An {inst} order is still unconfirmed at OKX after an hour, so no new entries yet. I keep retrying and watching open positions. Please check your OKX link.",
+})
+
+
+# ---- size followed from OKX ----
+TXT["ar"].update({"position_resized": "ℹ️ تغيّر حجم مركز {inst} في OKX إلى {contracts} عقد؛ حدّثتُ السجل وأواصل إدارته."})
+TXT["en"].update({"position_resized": "ℹ️ The {inst} position at OKX is now {contracts} contracts; I updated the ledger and keep managing it."})

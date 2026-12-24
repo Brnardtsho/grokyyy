@@ -13,6 +13,7 @@ MAX_OPEN_POSITIONS = 3
 ESTIMATED_ROUND_TRIP_COST = 0.0014
 MAX_PORTFOLIO_RISK_PCT = 0.03
 MAX_GROSS_EXPOSURE_MULTIPLE = 3.0
+COPY_MIN_CONTRACT_ACCOUNT_RISK_PCT = 0.0075  # small Auto accounts: a copy min-contract may risk up to 0.75% of the whole account
 MAX_GRID_LOSS_PCT = 0.03  # legacy hard ceiling; the live grid engine now uses a stricter sleeve/portfolio budget
 
 from strategies import ALL_INSTRUMENTS  # noqa: E402
@@ -116,12 +117,19 @@ def order_allowed(instrument: str, leverage: float, open_positions: int, has_sto
 def size_trade(allocation: float, entry: float, stop: float, risk_fraction: float, leverage: float,
                min_notional: float, open_notional: float = 0.0, *,
                max_total_notional: float | None = None,
-               cost_fraction: float = ESTIMATED_ROUND_TRIP_COST) -> tuple[float, str]:
+               cost_fraction: float = ESTIMATED_ROUND_TRIP_COST,
+               min_contract_budget: float = 0.0,
+               min_contract_ceiling: float | None = None) -> tuple[float, str]:
     """Return notional whose stop loss PLUS estimated round-trip costs fit the trade budget.
 
     A minimum exchange contract is accepted only when it fits the strategy's original
     risk budget. The previous 3%-of-allocation exception could multiply a 0.5% strategy
     risk by six; that exception is intentionally removed.
+
+    `risk_fraction` is the budget after the confidence / liquidity / volatility scales. On a small account those
+    scales can push it below what the smallest contract risks, so `min_contract_budget` (USDT) carries the unscaled
+    strategy budget, already limited by the caller to the remaining portfolio and cluster risk. It only decides
+    whether the smallest contract may be bought; it never enlarges a larger order.
     """
     if not all(math.isfinite(v) for v in (allocation, entry, stop, risk_fraction, leverage, min_notional, open_notional)):
         return 0.0, "bad_inputs"
@@ -150,6 +158,10 @@ def size_trade(allocation: float, entry: float, stop: float, risk_fraction: floa
         return wanted, "ok"
     if min_notional > exposure_cap:
         return 0.0, "min_contract_too_big"
-    if min_notional * risk_per_notional <= risk_budget:
+    # `min_contract_ceiling` (USDT, optional) lets the caller raise the hard ceiling above the sleeve's own 1.5%
+    # (small-account copy floor); the caller still limits it by the account, portfolio and cluster risk caps.
+    hard = allocation * RISK_PER_TRADE_PCT if min_contract_ceiling is None else max(0.0, min_contract_ceiling)
+    ceiling = max(risk_budget, min(min_contract_budget, hard))
+    if min_notional * risk_per_notional <= ceiling:
         return min_notional, "min_contract"
     return 0.0, "min_contract_too_risky"

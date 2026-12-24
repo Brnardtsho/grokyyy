@@ -15,12 +15,11 @@ from pathlib import Path
 
 from backtest import data as D
 from backtest.sim import metrics, run
+import quant
 from backtest.portfolio import (
-    CURRENT_AUTO_CORE_WEIGHTS, PRO_AUTO_CANDIDATE_WEIGHTS, LIQUIDITY_STRESS_PARTICIPATION,
+    Overlay, CURRENT_AUTO_CORE_WEIGHTS, PRO_AUTO_CANDIDATE_WEIGHTS, LIQUIDITY_STRESS_PARTICIPATION,
     metrics as portfolio_metrics, run_auto_core,
 )
-from strategies.base import ema
-from strategies.meanrev import MeanReversion
 from strategies.lottery import BreakoutLottery
 from strategies.momentum import TimeSeriesMomentum, TimeSeriesMomentum4H
 from strategies.trend import TrendDonchian
@@ -134,7 +133,6 @@ CANDIDATES = [
     ("momentum 4H (10 coins)", [TimeSeriesMomentum4H()], "4H", False),
     ("momentum 4H + BTC regime filter", [TimeSeriesMomentum4H()], "4H", True),
     ("momentum 4H core (BTC/ETH/SOL)", [Momentum4HCore()], "4H", False),
-    ("mean reversion RSI2 (calm markets)", [MeanReversion()], "1D", False),
     ("trend + momentum together", [TrendDonchian(), TimeSeriesMomentum()], "1D", False),
 ]
 
@@ -233,6 +231,9 @@ def main():
     # gross-exposure caps across mixed 1D/4H strategies. Copy/Grid are not fabricated:
     # no complete point-in-time leader-position/native-grid history exists in this dataset.
     portfolio_rows = []
+    policy_live = quant.load_policy()          # replay the overlay exactly as the live bot applies it
+    overlay = Overlay(policy_live, data)
+    report["quant_policy"] = {k: v for k, v in policy_live.items()}
     portfolio_candidates = [
         ("current_auto_ohlcv_core", [TrendDonchian(), BreakoutLottery()], CURRENT_AUTO_CORE_WEIGHTS),
         ("trend_only_reference", [TrendDonchian()], {"trend": 0.50}),
@@ -247,13 +248,13 @@ def main():
                "low_liquidity_participation_pct_avg_volume": round(LIQUIDITY_STRESS_PARTICIPATION * 100, 5)}
         row["years"] = {}
         for y in YEARS:
-            replay = run_auto_core(strats, data, start_ts=ms(y), end_ts=ms(y + 1), weights=weights, funding_history=funding)
+            replay = run_auto_core(strats, data, start_ts=ms(y), end_ts=ms(y + 1), weights=weights, funding_history=funding, overlay=overlay)
             row["years"][y] = portfolio_metrics(replay)
-        full = run_auto_core(strats, data, start_ts=ms(2022), end_ts=ms(2027), weights=weights, funding_history=funding)
-        high = run_auto_core(strats, data, start_ts=ms(2022), end_ts=ms(2027), weights=weights, stress=True, funding_history=funding)
+        full = run_auto_core(strats, data, start_ts=ms(2022), end_ts=ms(2027), weights=weights, funding_history=funding, overlay=overlay)
+        high = run_auto_core(strats, data, start_ts=ms(2022), end_ts=ms(2027), weights=weights, stress=True, funding_history=funding, overlay=overlay)
         tight = run_auto_core(strats, data, start_ts=ms(2022), end_ts=ms(2027), weights=weights,
-                              stress=True, participation=LIQUIDITY_STRESS_PARTICIPATION, funding_history=funding)
-        oos = run_auto_core(strats, data, start_ts=ms(2025), end_ts=ms(2027), weights=weights, funding_history=funding)
+                              stress=True, participation=LIQUIDITY_STRESS_PARTICIPATION, funding_history=funding, overlay=overlay)
+        oos = run_auto_core(strats, data, start_ts=ms(2025), end_ts=ms(2027), weights=weights, funding_history=funding, overlay=overlay)
         row["all"] = portfolio_metrics(full)
         row["all_high_cost"] = portfolio_metrics(high)
         row["low_liquidity_stress"] = portfolio_metrics(tight)

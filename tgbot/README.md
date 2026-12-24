@@ -11,7 +11,7 @@ New users start in paper mode. Live trading remains available to every user when
 | Method | Rules | Historical evidence (pre-2026-12-21 risk model; not a current forecast) | Risk per trade |
 |---|---|---|---|
 | 🧠 **Pro** (`strategies/momentum.py`, `momentum4h`) | 4H momentum (30/90 bars agree + EMA100 + ADX>=20), long and short on 10 liquid perps, only with the BTC daily regime (EMA100), 2.5xATR stop then 2.5xATR trailing stop | passed the walk-forward rule: profitable in each year 2022-2026, PF 1.38, max DD 20% (RESEARCH.md) | 0.75%, leverage <= 3x |
-| 📈 **Trend** (`strategies/trend.py`) | daily Donchian 55/20 on BTC, ETH, SOL; stop 2xATR; exit on 20-day channel | historically PF 2.89; only 79 trades, low sample size | 1.5%, leverage <= 3x |
+| 📈 **Trend** (`strategies/trend.py`) | daily Donchian 55/20 on BTC, ETH, SOL; stop 2xATR; exit on 20-day channel; in a confirmed downtrend of the coin, shorts already on a 20-day low | historically PF 2.89; only 79 trades, low sample size | 1.5%, leverage <= 3x |
 | 🎰 **Meme breakout** (`strategies/lottery.py`) | 20-day closing high on 2x volume, 11 liquid meme perps, stop 8%, exit below EMA10 | weak: ~30% win rate, median trade loses, lost money in 2026, survivor-biased list | 0.5%, leverage <= 2x |
 | 👥 **Copy traders** (`copytrade.py`) | follows public OKX lead traders with at least 15 history trades and a positive price-return mean after estimated costs; 8% stop | limited 90-day sample; second half PF 1.29; hypothesis, not proven | 1.5% of its sleeve |
 | 🤖 **Auto** (`regime.py`) | classifies BTC regime; chooses Trend, Copy, Meme and a bearish-only Short Grid sleeve; holds at least 20% cash | deterministic and explainable, not a trained model; `/why` explains the state, allocation and risk scale | bounded by per-trade and portfolio risk |
@@ -78,6 +78,8 @@ tokens; the bot never sees a password. The `okx` CLI is then run with that user'
 
 ## Security rules enforced in code
 - Command allowlist (`okx_client.run_okx`): only account balance/positions/positions-history/config, public ticker/candles, and approved swap place/get/close/cancel/orders/leverage plus the restricted grid subcommands.
+- Stop-loss watchdog (`engine._watch_stop`): every cycle each open live position must have a stop resting on OKX. A confirmed missing stop is restored reduce-only at the tracked price (the only algo order the bot places); if the price is already past it or OKX refuses it, the position is closed. A failed query never triggers an action. A take-profit cancelled together with the stop is not restored.
+- API-key linking reads the key's permissions from OKX and refuses keys with Withdraw, without Trade, or with unreadable permissions. Docker redeploys let the engine finish its cycle (SIGTERM, 60s grace).
   There is no code path for withdrawals or transfers (tested).
 - New users start in **paper** mode. Real mode is open to everyone by default (`LIVE_ENABLED=true`, `LIVE_ALL_USERS=true`) but each user must accept the disclaimer, link their own OKX account and press the live-confirm button. `LIVE_ENABLED=false` is the operator kill switch (forces everyone to paper); `LIVE_ALL_USERS=false` + `LIVE_ALLOWLIST=<ids>` restricts it.
   On Oracle both come from the repository file `deploy/okx-bot/LIVE_ON` (the code default is now open to all users; delete that file or set `LIVE_ENABLED=false` to force paper).
@@ -146,7 +148,7 @@ Modelled on Freqtrade's StoplossGuard / MaxDrawdown / CooldownPeriod / LowProfit
 
 
 ## Professional risk and decision systems (2026-12-21)
-- Portfolio sizing reserves estimated round-trip costs and refuses a minimum contract that exceeds the strategy's original risk budget. All open positions share a 3% total stop-risk budget and a 3x gross exposure ceiling.
+- Portfolio sizing reserves estimated round-trip costs and refuses a minimum contract that exceeds the strategy's original risk budget (the confidence, liquidity and volatility scales shrink normal orders but do not by themselves block the smallest contract on a small account). All open positions share a 3% total stop-risk budget and a 3x gross exposure ceiling.
 - Market intelligence checks OKX funding rate, open interest and bid/ask spread. Missing data, extreme spreads, directionally crowded funding and sharp OI contractions block new entries; rapid OI surges reduce risk. The OI change sample is process-local and needs ten minutes of data after a restart; all new entries are blocked during this warm-up.
 - The Auto evidence score is a transparent weighted score (ADX trend strength 40%, 20-day momentum 35%, EMA alignment 25%, adjusted for volatility); it scales risk and is shown to the user. It is a deterministic scoring model, not a trained neural network.
 - Auto classifies the BTC daily regime (uptrend, downtrend, sideways, transition, high volatility, unknown), adjusts its risk scale and can remain in cash. These are deterministic rules, not a trained neural model.
@@ -171,3 +173,33 @@ Modelled on Freqtrade's StoplossGuard / MaxDrawdown / CooldownPeriod / LowProfit
 - Drafts are temporary previews; each completed response is still sent with regular `sendMessage` so it remains in chat.
 - Groups/channels and unavailable draft endpoints safely fall back to normal messages. Draft API errors never block a final reply.
 - This is native Telegram live-reply streaming, not paid broadcasting; no Telegram Stars are used.
+
+## Quant engine (cleaned 2026-12-23)
+
+Pure Python, no new dependencies. The overlay may only shrink or skip a trade, or tighten a stop; the hard limits in `risk.py` are unchanged.
+Switches live in `quant_policy.json` (missing or malformed file = everything off). Every switch there belongs to a module that
+is present and active; parts that failed their test were deleted, not left switched off. Evidence is in RESEARCH.md.
+
+| Active part | File |
+|---|---|
+| Separate paper and live ledgers (equity, daily cap, kill switch, protections) | `engine.py`, `store.py` |
+| Entry protections measured against the whole budget, not one Auto sleeve | `engine.py` |
+| Exchange-side trailing stop (amend in place, read back, never loosen or cancel), `trend` only, 1 ATR buffer | `okx_client.py`, `engine.py` |
+| Volatility targeting | `portfolio_opt.py`, `quant.py` |
+| Correlated-cluster cap (never bound in the Auto replay; binds for single-method Trend users, see RESEARCH.md) | `portfolio_opt.py`, `quant.py` |
+| Order book, order flow and taker filters (block or shrink only) | `intelligence.py`, `marketdata.py`, `ws_feed.py` |
+| Risk-adjusted copy-trader ranking; copy signals pass the market filter | `copytrade.py`, `engine.py` |
+| Fill-quality logging (slippage in bps per live entry) | `analytics.py`, `engine.py` |
+
+Removed after testing (details and numbers in RESEARCH.md): HMM regime scaling (`regime_hmm.py`), meta-labeller
+(`meta_model.py`, `meta_model_weights.json`), hedge sleeve weighting, post-only entries (`execution.py`), delta-neutral funding
+carry (`funding_arb.py`, `backtest/research_funding.py`, `backtest/funding_data.py`), range mean reversion, cross-sectional
+momentum and funding reversal (`strategies/`).
+
+## Live market feed
+
+`ws_feed.py` reads OKX public `books5` and `trades` over WebSocket (tornado, already installed): order book imbalance,
+order flow imbalance, cumulative volume delta, taker buy ratio, micro-price and spread. The live signal filters use it
+while it is under 10 seconds old and fall back to REST otherwise. A snapshot per instrument is stored every 5 minutes
+(kept 120 days) to build point-in-time history. Set `WS_FEED=false` to disable it.
+

@@ -11,6 +11,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+import quant
 import regime
 import risk
 from backtest.data import BAR_MS
@@ -72,6 +73,7 @@ class _Open:
     trade: Trade
     mark: float
     next_funding_ts: int
+    trail: float | None = None     # ratcheted exchange stop; risk budgeting keeps the initial stop
 
 
 def allocate_sleeves(active: list[str], weights: dict[str, float]) -> dict[str, float]:
@@ -201,7 +203,8 @@ def run_auto_core(strategies: list[Strategy], data: dict[str, dict[str, list[Can
                   allocation: float = 1000.0, start_ts: int = 0, end_ts: int | None = None,
                   weights: dict[str, float] | None = None, stress: bool = False,
                   participation: float = MAX_PARTICIPATION, funding_rate: float = FUNDING_8H,
-                  funding_history: dict[str, dict[int, float | None]] | None = None) -> Result:
+                  funding_history: dict[str, dict[int, float | None]] | None = None,
+                  overlay: "Overlay | None" = None) -> Result:
     """Replay 1D/4H strategies through one risk budget and common execution ledger.
 
     Observed funding records use the exact OKX settlement timestamp and *realizedRate*
@@ -346,10 +349,11 @@ def run_auto_core(strategies: list[Strategy], data: dict[str, dict[str, list[Can
                 continue
             idx, candle = hit_data
             marks[tr.inst] = candle.c
-            hit = (tr.side == "long" and candle.l <= tr.stop) or (tr.side == "short" and candle.h >= tr.stop)
+            stop_px = tr.stop if pos.trail is None else pos.trail
+            hit = (tr.side == "long" and candle.l <= stop_px) or (tr.side == "short" and candle.h >= stop_px)
             avg_vol = _avg_volume(series[pair], idx)
             if hit:
-                raw = min(tr.stop, candle.o) if tr.side == "long" else max(tr.stop, candle.o)
+                raw = min(stop_px, candle.o) if tr.side == "long" else max(stop_px, candle.o)
                 # A stop may have fired before this candle was complete. Price its
                 # spread/impact from the previous completed candle to avoid look-ahead.
                 prior_idx = max(0, idx - 1)
@@ -365,6 +369,11 @@ def run_auto_core(strategies: list[Strategy], data: dict[str, dict[str, list[Can
                 if should_exit and next_open:
                     close_pos(pos, next_open.o, ts, why, candle, avg_vol)
                     continue
+                if overlay is not None:
+                    level = quant.exchange_stop_level(strat, tr.side, tr.entry_ts, history, stop_px,
+                                                      quant.trail_buffer(overlay.policy, strat.id))
+                    if level is not None:
+                        pos.trail = level
 
         # Generate only confirmed-bar signals. A signal executes at the next bar open at ts.
         # BTC regime is unchanged between daily closes; cache it by completed daily bar.
@@ -445,6 +454,12 @@ def run_auto_core(strategies: list[Strategy], data: dict[str, dict[str, list[Can
                 open_risk = [{"notional": p.trade.notional, "entry": p.trade.entry, "stop": p.trade.stop} for p in positions]
                 remaining = risk.remaining_portfolio_risk(allocation, open_risk)
                 budget = min(allocation * share * strat.risk_per_trade * max(0.0, min(1.0, market_scale)), remaining)
+                if overlay is not None:
+                    budget *= overlay.scale(strat, sig, series[pair][max(0, idx - 299):idx + 1], ts, positions,
+                                            allocation, budget, share)
+                    if budget <= 0:
+                        stats["overlay_rejections"] = stats.get("overlay_rejections", 0) + 1
+                        continue
                 gross_left = max(0.0, allocation * risk.MAX_GROSS_EXPOSURE_MULTIPLE - risk.gross_exposure_used(open_risk))
                 sleeve_open_notional = sum(
                     p.trade.notional for p in positions if p.trade.strategy == strat.id
@@ -499,3 +514,28 @@ def run_auto_core(strategies: list[Strategy], data: dict[str, dict[str, list[Can
     if result.equity and result.trades:
         result.equity[-1] = (result.equity[-1][0], allocation + realized)
     return result
+
+
+class Overlay:
+    """Replays quant.entry_scale with only the daily bars that had closed by the decision time."""
+
+    def __init__(self, policy: dict, data: dict):
+        self.policy = {**quant.OFF, **policy}
+        self.daily = data.get("1D", {})
+        self._closes = {k: [c.ts + DAY for c in v] for k, v in self.daily.items()}
+
+    def _upto(self, inst, ts, n=330):
+        stamps = self._closes.get(inst)
+        if not stamps:
+            return []
+        i = bisect_right(stamps, ts)
+        return self.daily[inst][max(0, i - n):i]
+
+    def scale(self, strat, sig, history, ts, positions, allocation, budget, share):
+        open_risks = [(p.trade.inst, p.trade.side,
+                       risk.trade_risk_amount(p.trade.notional, p.trade.entry, p.trade.stop)) for p in positions]
+        daily = {k: self._upto(k, ts, 121) for k in {sig.inst, *(r[0] for r in open_risks)}} if open_risks else {}
+        scale, _, _ = quant.entry_scale(
+            self.policy, inst=sig.inst, side=sig.side, bar=strat.bar, history=history, daily=daily,
+            open_risks=open_risks, allocation=allocation, budget=budget, base_risk_pct=strat.risk_per_trade)
+        return scale

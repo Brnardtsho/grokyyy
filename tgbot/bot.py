@@ -20,7 +20,9 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import config
 import engine
 import marketdata
+import ws_feed
 import okx_client as okx
+import public_ip
 import protections
 import risk
 import signals_feed
@@ -71,19 +73,32 @@ def _kb(rows) -> ReplyKeyboardMarkup:
 
 
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
+    """Main menu: setup, monitoring, start/stop. Everything occasional lives in «🧰 المزيد»."""
     u = S().user(uid)
     L = u["lang"]
     rows = [
+        [t(L, "btn_status"), t(L, "btn_positions"), t(L, "btn_report")],
         [t(L, "btn_connect"), t(L, "btn_amount")],
-        [t(L, "btn_strategy"), t(L, "btn_mode"), t(L, "btn_resume") if u["paused"] else t(L, "btn_pause")],
-        [t(L, "btn_status"), t(L, "btn_positions"), t(L, "btn_prices")],
-        [t(L, "btn_report"), t(L, "btn_activity"), t(L, "btn_why")],
-        [t(L, "btn_feed"), t(L, "btn_panic")],
+        [t(L, "btn_strategy"), t(L, "btn_mode")],
+        [t(L, "btn_resume") if u["paused"] else t(L, "btn_pause"), t(L, "btn_panic")],
+        [t(L, "btn_more")],
+    ]
+    return _kb(rows)
+
+
+def more_kb(L: str) -> ReplyKeyboardMarkup:
+    return _kb([
+        [t(L, "btn_prices"), t(L, "btn_feed")],
+        [t(L, "btn_activity"), t(L, "btn_why")],
         [t(L, "btn_analytics"), t(L, "btn_plans"), t(L, "btn_support")],
         [t(L, "btn_help"), t(L, "btn_lang")],
         [t(L, "btn_disclaimer"), t(L, "btn_logout")],
-    ]
-    return _kb(rows)
+        [t(L, "btn_home")],
+    ])
+
+
+def connect_kb(L: str) -> ReplyKeyboardMarkup:
+    return _kb([[t(L, "btn_oauth")], [t(L, "btn_apikey")], [t(L, "btn_home")]])
 
 
 def amount_kb(L: str) -> ReplyKeyboardMarkup:
@@ -129,6 +144,7 @@ def _build_label_map() -> dict[str, str]:
                         ("btn_status", "status"), ("btn_positions", "positions"), ("btn_prices", "prices"), ("btn_feed", "feed"), ("btn_activity", "activity"), ("btn_report", "report"), ("btn_why", "why"),
                         ("btn_panic", "panic"), ("btn_lang", "lang"), ("btn_disclaimer", "disclaimer"), ("btn_logout", "logout"),
                         ("btn_analytics", "analytics"), ("btn_plans", "plans"), ("btn_support", "paysupport"),
+                        ("btn_more", "more"), ("btn_oauth", "oauth"), ("btn_apikey", "apikey"),
                         ("btn_yes_panic", "panic_yes"), ("btn_yes_logout", "logout_yes"), ("btn_live_yes", "live_yes"),
                         ("amount_other", "amt:other"), ("mode_paper", "mode:paper"), ("mode_live", "mode:live"),
                         ("agree", "consent:yes"), ("decline", "consent:no"), ("check_btn", "chk:login")]:
@@ -234,7 +250,35 @@ def disclaimer_text(L: str) -> str:
     return t(L, "disclaimer") + (t(L, "fee_disclosure") if (config.OKX_AI_BUILDER_CODE or config.OKX_REFERRAL_URL) else "")
 
 
+async def with_server_ip(L: str, text: str) -> str:
+    """Appends the bot server's public IPv4 (copyable <code>) for OKX «Trusted IPs»; unchanged when the IP is unknown. Shown to every user."""
+    try:
+        ip = await public_ip.public_ipv4()
+    except Exception:
+        ip = None
+    return text + t(L, "server_ip_note", ip=html.escape(ip)) if ip else text
+
+
 async def cmd_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Connection screen: shows the current link and offers the two connection methods."""
+    uid = await guard(update)
+    if uid is None:
+        return
+    L = lang_of(uid)
+    ctx.user_data.pop("await_apikey", None)
+    try:
+        st = await okx.login_status(uid)
+    except okx.OkxError:
+        st = "unknown"
+    if st == "logged_in":
+        S().set(uid, connected=1)
+        how = t(L, "conn_via_apikey" if okx.api_key_configured(uid) else "conn_via_oauth")
+        await reply(update, await with_server_ip(L, t(L, "connect_menu_linked", how=how)), connect_kb(L), html=True)
+    else:
+        await reply(update, await with_server_ip(L, t(L, "connect_menu")), connect_kb(L), html=True)
+
+
+async def cmd_oauth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = await guard(update)
     if uid is None:
         return
@@ -242,10 +286,12 @@ async def cmd_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     draft = _draft_for(update, ctx)
     await draft.update(t(L, "stream_connect_start"))
     try:
-        if await okx.login_status(uid) == "logged_in":
+        if not okx.api_key_configured(uid) and await okx.login_status(uid) == "logged_in":
             S().set(uid, connected=1)
             await reply(update, t(L, "already_connected"), info=True)
             return
+        if okx.api_key_configured(uid):
+            okx.remove_api_key(uid)        # the user explicitly chose the OKX link; the CLI would otherwise keep using the key
         await draft.update(t(L, "stream_connect_create"))
         info = await okx.begin_login(uid)
     except okx.OkxError as e:
@@ -263,6 +309,70 @@ async def cmd_connect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if old:
             old.cancel()
         _login_tasks[uid] = asyncio.create_task(_poll_login(ctx.application, uid, update.effective_chat.id))
+
+
+async def cmd_apikey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = await guard(update)
+    if uid is None:
+        return
+    L = lang_of(uid)
+    ctx.user_data["await_apikey"] = True
+    await reply(update, await with_server_ip(L, t(L, "apikey_prompt")), _kb([[t(L, "btn_cancel")]]), html=True)
+
+
+def parse_api_credentials(text: str) -> tuple[str, str, str] | None:
+    parts = [x.strip() for x in text.replace(",", "\n").splitlines() if x.strip()]
+    if len(parts) != 3 or any(len(x) > 200 or any(c.isspace() for c in x) for x in parts):
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+async def do_apikey_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    uid = update.effective_user.id
+    L = lang_of(uid)
+    try:   # the message carries secrets: remove it from the chat whatever happens next
+        await update.effective_message.delete()
+    except Exception:
+        pass
+    creds = parse_api_credentials(text)
+    if creds is None:
+        ctx.user_data["await_apikey"] = True
+        await reply(update, t(L, "apikey_bad_format"), _kb([[t(L, "btn_cancel")]]))
+        return
+    previous = okx.read_api_key_file(uid)
+    okx.save_api_key(uid, *creds)
+    try:
+        await okx.usdt_balance(uid)
+        perms = await okx.key_permissions(uid)
+    except okx.OkxError as e:
+        okx.restore_api_key_file(uid, previous)      # a rejected or unverified key never replaces a working one
+        S().log(uid, "apikey_rejected", str(e)[:120])
+        if okx.is_transient(e):
+            await reply(update, t(L, "apikey_unverified"))
+        else:
+            await reply(update, t(L, "apikey_invalid"))
+        return
+    # Least privilege: a key that can move funds is never stored, and a read-only key cannot place or protect orders.
+    problem = ("apikey_unverified" if perms is None else "apikey_withdraw" if "withdraw" in perms
+               else "apikey_no_trade" if "trade" not in perms else None)
+    if problem:
+        okx.restore_api_key_file(uid, previous)
+        S().log(uid, "apikey_rejected", problem)
+        await reply(update, t(L, problem))
+        return
+    S().set(uid, connected=1)
+    S().log(uid, "connected", "api_key")
+    for key in (f"relink_notice_ts:{uid}", f"relink_open:{uid}"):
+        S().meta_delete(key)
+    await reply(update, t(L, "apikey_ok"))
+
+
+async def cmd_more(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = await guard(update)
+    if uid is None:
+        return
+    L = lang_of(uid)
+    await reply(update, t(L, "more_title"), more_kb(L))
 
 
 async def do_check(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -402,10 +512,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if action:
         ctx.user_data.pop("await_amount", None)
+        ctx.user_data.pop("await_apikey", None)
         _cancel_live(uid)
         await dispatch(update, ctx, action)
         return
     L = lang_of(uid)
+    if ctx.user_data.pop("await_apikey", False):
+        await do_apikey_input(update, ctx, text)
+        return
     if ctx.user_data.pop("await_amount", False):
         try:
             amount = float(text.replace(",", "."))
@@ -458,7 +572,7 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await draft.update(t(L, "stream_status_progress", done=index, total=len(open_pos)))
-    closed = S().closed_positions(uid, 200)
+    closed = S().closed_positions(uid, 200, mode=u["mode"])
     day_start = int(now // 86400 * 86400 * 1000)
     today_pnl = sum(p["pnl"] or 0.0 for p in closed if (p["exit_ts"] or 0) >= day_start)
     opened_24h = sum(1 for p in open_pos + closed if p["opened_ts"] >= (now - 86400) * 1000)
@@ -472,6 +586,9 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              t(L, "dash_pos", n=len(open_pos), unreal=f"{unreal:+.2f}", today=f"{today_pnl:+.2f}"),
              t(L, "dash_prot_ok" if ok else "dash_prot_on", why=t(L, prot) if not ok else ""),
              t(L, "dash_feed_on" if u["feed_on"] == 1 else "dash_feed_off")]
+    halt = S().meta_get(f"trade_halt:{uid}")
+    if halt:
+        lines.append(t(L, "dash_halt", why=str(halt).partition(":")[0]))
     if d and u["strategy"] == "auto":
         lines.append(t(L, "dash_decision", d=(d.partition("|||")[0] if L == "ar" else d.partition("|||")[2])))
     if u["paused"] and not (u["amount"] and u["strategy"]):
@@ -651,7 +768,7 @@ async def cmd_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     draft = _draft_for(update, ctx)
     await draft.update(t(L, "stream_report_start"))
-    closed = S().closed_positions(uid, None)
+    closed = S().closed_positions(uid, None, mode=u["mode"])
     realized = sum(p["pnl"] or 0.0 for p in closed)
     unreal = 0.0
     open_pos = S().open_positions(uid)
@@ -993,7 +1110,13 @@ async def on_card_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await cmd_start(update, ctx)
         return
     L = lang_of(uid)
-    _, kind, rest = q.data.split(":", 2)
+    try:
+        _, kind, rest = q.data.split(":", 2)
+        if kind not in ("n", "L", "S"):
+            raise ValueError(kind)
+    except ValueError:
+        await reply(update, t(L, "old_button"), info=True)
+        return
     cards = await signals_feed.scan()
     if kind == "n":
         if not cards:
@@ -1064,7 +1187,7 @@ async def do_lang(update: Update, ctx: ContextTypes.DEFAULT_TYPE, code: str):
 
 
 async def dispatch(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action: str):
-    simple = {"home": show_menu, "connect": cmd_connect, "amount": cmd_amount,
+    simple = {"home": show_menu, "connect": cmd_connect, "more": cmd_more, "oauth": cmd_oauth, "apikey": cmd_apikey, "amount": cmd_amount,
               "help": cmd_help, "strategy": cmd_strategy, "mode": cmd_mode,
               "toggle": do_toggle, "status": cmd_status, "positions": cmd_positions, "report": cmd_report, "why": cmd_why,
               "analytics": cmd_analytics, "plans": cmd_plans, "paysupport": cmd_paysupport,
@@ -1086,8 +1209,17 @@ async def dispatch(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action: str):
 
 
 async def on_legacy_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Old inline buttons from earlier versions: just answer and show the bottom menu."""
-    await update.callback_query.answer()
+    """Old inline buttons from earlier versions: answer politely (no crash) and show the bottom menu."""
+    q = update.callback_query
+    uid = q.from_user.id
+    try:
+        await q.answer(t(lang_of(uid), "old_button"), show_alert=False)
+    except Exception:
+        pass
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     await show_menu(update, ctx)
 
 
@@ -1115,7 +1247,30 @@ def make_notifier(app: Application):
     return notify
 
 
+# A redeploy sends SIGTERM: run_polling then stops Telegram and calls _post_stop, which waits for the engine's cycle.
+# Keep below stop_grace_period in deploy/okx-bot/docker-compose.yml.
+ENGINE_DRAIN_S = 50
+_engine: tuple[asyncio.Task, asyncio.Event] | None = None
+
+
+async def _post_stop(app: Application):
+    global _engine
+    if ws_feed.ACTIVE:
+        ws_feed.ACTIVE.stop()
+    if not _engine:
+        return
+    (task, stop), _engine = _engine, None
+    stop.set()
+    done, _ = await asyncio.wait({task}, timeout=ENGINE_DRAIN_S)
+    if not done:
+        log.warning("engine cycle still running after %ss, cancelling", ENGINE_DRAIN_S)
+        task.cancel()
+    else:
+        log.info("engine stopped cleanly")
+
+
 async def _post_init(app: Application):
+    global _engine
     if config.HEALTH_PORT and not config.WEBHOOK_URL:
         app.create_task(_health_server(config.HEALTH_PORT))
     try:   # keyboard-first bot; commands remain shortcuts for the most common actions
@@ -1130,13 +1285,17 @@ async def _post_init(app: Application):
     except Exception:
         log.warning("set_my_commands failed")
     if not config.WEBHOOK_URL:   # hosts that stay awake run the engine loop; sleeping hosts use `python tick.py` from a scheduler
-        app.create_task(engine.run_loop(S(), make_notifier(app), send_card=make_card_sender(app)))
+        if os.getenv("WS_FEED", "true").strip().lower() == "true":
+            ws_feed.ACTIVE = engine.build_feed()
+            app.create_task(ws_feed.ACTIVE.run())
+        stop = asyncio.Event()
+        _engine = (asyncio.create_task(engine.run_loop(S(), make_notifier(app), send_card=make_card_sender(app), stop=stop)), stop)
 
 
 def build_app() -> Application:
     global store
     store = Store(config.DATA_DIR / "bot.sqlite3")
-    app = Application.builder().token(config.TOKEN).post_init(_post_init).build()
+    app = Application.builder().token(config.TOKEN).post_init(_post_init).post_stop(_post_stop).build()
     for name, fn in [("start", cmd_start), ("disclaimer", cmd_disclaimer), ("connect", cmd_connect), ("amount", cmd_amount),
                      ("help", cmd_help), ("cancel", cmd_cancel),
                      ("mode", cmd_mode), ("status", cmd_status), ("pause", cmd_pause), ("resume", cmd_resume),
